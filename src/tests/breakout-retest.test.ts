@@ -4,6 +4,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { evaluateBreakoutRetestSystem } from '../analysis/breakout-retest/index.ts';
 import { runDeterministicAnalysis } from '../analysis/engine.ts';
+import { runCausalSRBacktest } from '../analysis/sr-signals/causal-backtest.ts';
 import {
   buildSRSignalRecordFromSetup,
   computeSRAccuracyStats,
@@ -1185,9 +1186,8 @@ describe('Breakout, Retest, Trendline & Zero-Default Display System', () => {
         closed: true,
       }));
     specs.push({ o: 99.6, h: 101.8, l: 99.5, c: 101.6, v: 1850, closed: true });
-    specs.push({ o: 101.6, h: 102.0, l: 101.2, c: 101.7, v: 1200, closed: true });
-    specs.push({ o: 101.3, h: 101.5, l: 100.2, c: 101.0, v: 1400, closed: true });
-    specs.push({ o: 101.0, h: 101.6, l: 100.9, c: 101.4, v: 1000, closed: false });
+    specs.push({ o: 101.6, h: 101.9, l: 100.2, c: 101.6, v: 1350, closed: true });
+    specs.push({ o: 101.6, h: 102.4, l: 101.5, c: 102.2, v: 1100, closed: false });
 
     const candles = makeCandles(specs);
     // Wide 1.8 ATR zone [98.7 .. 100.5] and far target way above (+10R)
@@ -1202,8 +1202,8 @@ describe('Breakout, Retest, Trendline & Zero-Default Display System', () => {
       symbol: 'BTCUSDT',
       timeframe: '15m',
       candles,
-      atr: 1.0,
-      currentPrice: 101.4,
+      atr: 1.25,
+      currentPrice: 102.2,
       zones: [wideRes, farTarget],
       trendlines: [],
       config: DEFAULT_SMART_ALERT_CONFIG,
@@ -2067,6 +2067,154 @@ describe('Breakout, Retest, Trendline & Zero-Default Display System', () => {
     expect(expired).toBeDefined();
     expect(expired!.confirmationStatusLabel).toContain('Missed');
   });
+
+  it('runs 100% strictly causal S&R-only walk-forward backtest with zero look-ahead bias', () => {
+    const fixtureClosed = (fixtureCandles as Candle[]).map((c) => ({ ...c, isClosed: true }));
+    // Build a 240-bar series from fixture cycles concatenated seamlessly in time so >=240 bars run through full evaluation
+    const step = 900;
+    const baseStart = fixtureClosed[0].time;
+    const allCandles: Candle[] = Array.from({ length: 240 }, (_, i) => {
+      const src = fixtureClosed[i % fixtureClosed.length];
+      return {
+        ...src,
+        time: baseStart + i * step,
+        isClosed: true,
+      };
+    });
+
+    const cutIdx = 175;
+    const prefixCandles = allCandles.slice(0, cutIdx);
+    const cutTimeMs = prefixCandles[prefixCandles.length - 1].time * 1000;
+
+    const prefixResult = runCausalSRBacktest({
+      symbol: 'BTCUSDT',
+      timeframe: '15m',
+      candles: prefixCandles,
+      maxRecords: 200,
+    });
+    const fullResult = runCausalSRBacktest({
+      symbol: 'BTCUSDT',
+      timeframe: '15m',
+      candles: allCandles,
+      maxRecords: 200,
+    });
+
+    // S&R-only: zero trendline signals allowed
+    expect(fullResult.signals.every((r) => r.sourceType === 'sr_zone')).toBe(true);
+
+    // Every signal emitted on or before prefix cutoff must match identically in entry, SL, TP1, TP2, and source
+    // (proving future bars after cutIdx can never alter past S&R zones, swings, anchors, or signals)
+    const fullBeforeCut = fullResult.signals
+      .filter((r) => r.entryTime <= cutTimeMs)
+      .map((r) => ({
+        dedupeKey: r.dedupeKey,
+        direction: r.direction,
+        entryTime: r.entryTime,
+        entryPrice: r.entryPrice,
+        stopLoss: r.stopLoss,
+        tp1: r.tp1,
+        tp2: r.tp2,
+      }));
+    const prefixCanonical = prefixResult.signals.map((r) => ({
+      dedupeKey: r.dedupeKey,
+      direction: r.direction,
+      entryTime: r.entryTime,
+      entryPrice: r.entryPrice,
+      stopLoss: r.stopLoss,
+      tp1: r.tp1,
+      tp2: r.tp2,
+    }));
+
+    expect(fullBeforeCut).toEqual(prefixCanonical);
+  });
+
+  it('expires stale TRIGGERED RETEST_CONFIRMED alerts when invalidated, outside entryZone, or aged past TTL', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sr-stale-trig-'));
+    try {
+      const store = new PlatformSqliteStore(path.join(tmpDir, 'platform.sqlite'));
+      const manager = new SmartAlertManager(store);
+      const t0 = 1_700_000_000_000;
+
+      const staleTrigger: SmartTradeSetupAlert = {
+        id: 'smart:stale_1h',
+        dedupeKey: 'BTCUSDT:1H:zone:r1:SELL:RETEST_CONFIRMED:100',
+        symbol: 'BTCUSDT',
+        timeframe: '1H',
+        direction: 'SELL',
+        stage: 'RETEST_CONFIRMED',
+        setupKind: 'bounce_reversal',
+        status: 'TRIGGERED',
+        retestOutcome: 'confirmed',
+        sourceType: 'sr_zone',
+        sourceId: 'zone:r1',
+        sourceLabel: '4H Swing Resistance',
+        levelStrength: 'Strong',
+        levelTier: 'S',
+        entryZone: { lower: 50600, upper: 50680 },
+        entryPrice: 50624.86,
+        stopLoss: 51050,
+        tp1: 49900,
+        tp2: 49200,
+        riskRewardRatio: 1.7,
+        tp2RiskReward: 3.35,
+        confluenceScore: 88,
+        confirmationStatusLabel: 'SELL Setup Ready',
+        confirmationDetails: ['Bearish Pin Rejection'],
+        obstructionWarning: null,
+        marketStructureContext: 'BEARISH',
+        mtfTrend: 'bearish',
+        paPattern: 'Bearish Pin Rejection',
+        volumeRatio: 1.4,
+        hasTrendlineConfluence: false,
+        breakoutTime: null,
+        retestTime: t0,
+        detectedAt: t0,
+        updatedAt: t0,
+        triggeredAt: t0,
+        expiredAt: null,
+      };
+
+      manager.syncEvaluatedSetups({
+        symbol: 'BTCUSDT',
+        timeframe: '1H',
+        setups: [staleTrigger],
+        currentPrice: 50630,
+        nowMs: t0,
+      });
+      expect(manager.getAlerts({ status: 'TRIGGERED' })).toHaveLength(1);
+
+      // Fresh evaluation dropped the setup and price moved out of entryZone (between entry and SL) -> must expire cleanly
+      manager.syncEvaluatedSetups({
+        symbol: 'BTCUSDT',
+        timeframe: '1H',
+        setups: [],
+        currentPrice: 50920,
+        nowMs: t0 + 3_600_000,
+      });
+      expect(manager.getAlerts({ status: 'TRIGGERED' })).toHaveLength(0);
+      const exp = manager.getAlerts({ status: 'EXPIRED' }).find((a) => a.id === 'smart:stale_1h');
+      expect(exp).toBeDefined();
+      expect(exp!.confirmationStatusLabel).toBe('Missed (Price Moved)');
+
+      // Persisted >6 bars old TRIGGERED alert must auto-expire on store rehydration
+      const ancientTrigger: SmartTradeSetupAlert = {
+        ...staleTrigger,
+        id: 'smart:ancient_1h',
+        dedupeKey: 'BTCUSDT:1H:zone:r2:SELL:RETEST_CONFIRMED:50',
+        retestTime: Date.now() - 8 * 3_600_000,
+        triggeredAt: Date.now() - 8 * 3_600_000,
+        detectedAt: Date.now() - 8 * 3_600_000,
+        updatedAt: Date.now() - 8 * 3_600_000,
+      };
+      store.upsertSmartAlert(ancientTrigger);
+      const reloaded = new SmartAlertManager(store);
+      expect(reloaded.getAlerts({ status: 'TRIGGERED' })).toHaveLength(0);
+      store.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
+
 
 

@@ -66,13 +66,15 @@ function getTrendlineStrength(tl: Trendline): 'Strong' | 'Weak' {
 
 function computeMtfConsensus(
   mtfLanes: MtfSRLane[] | undefined,
-  fallbackStructure?: MarketStructureState
+  fallbackStructure?: MarketStructureState,
+  timeframe?: Timeframe
 ): 'bullish' | 'bearish' | 'consolidation' {
   if (!mtfLanes || mtfLanes.length === 0) {
     return fallbackStructure?.trend ?? 'consolidation';
   }
   let bull = 0;
   let bear = 0;
+  let htfAnchorTrend: 'bullish' | 'bearish' | 'consolidation' | null = null;
   for (const lane of mtfLanes) {
     if (!lane.available) continue;
     const weight =
@@ -89,12 +91,25 @@ function computeMtfConsensus(
                 : 0.75;
     if (lane.trend === 'bullish') bull += weight;
     else if (lane.trend === 'bearish') bear += weight;
+    if ((timeframe === '5m' || timeframe === '15m') && (lane.timeframe === '1H' || lane.timeframe === '4H')) {
+      if (lane.trend !== 'consolidation') htfAnchorTrend = lane.trend;
+    }
   }
-  if (bull >= bear + 1.5) return 'bullish';
-  if (bear >= bull + 1.5) return 'bearish';
-  if (bull > bear) return 'bullish';
-  if (bear > bull) return 'bearish';
-  return fallbackStructure?.trend ?? 'consolidation';
+  const rawConsensus: 'bullish' | 'bearish' | 'consolidation' =
+    bull >= bear + 1.5
+      ? 'bullish'
+      : bear >= bull + 1.5
+        ? 'bearish'
+        : bull > bear
+          ? 'bullish'
+          : bear > bull
+            ? 'bearish'
+            : fallbackStructure?.trend ?? 'consolidation';
+  // Prevent short-term 5m/15m whipsaw bounces from overriding a clear opposing 1H/4H anchor
+  if ((timeframe === '5m' || timeframe === '15m') && htfAnchorTrend && rawConsensus !== htfAnchorTrend) {
+    return 'consolidation';
+  }
+  return rawConsensus;
 }
 
 function getCandleConviction(
@@ -602,7 +617,7 @@ export function evaluateBreakoutRetestSystem(
     return count >= 5 ? sum / count : 0;
   };
 
-  const mtfConsensus = computeMtfConsensus(mtfLanes, marketStructure);
+  const mtfConsensus = computeMtfConsensus(mtfLanes, marketStructure, timeframe);
   const hasMtfContext = Boolean(
     (mtfLanes && mtfLanes.some((l) => l.available)) || marketStructure
   );
@@ -814,14 +829,18 @@ export function evaluateBreakoutRetestSystem(
             const conviction = getCandleConviction(c, activeBreakout.direction);
             const lowerWick = Math.min(c.open, c.close) - c.low;
             const upperWick = c.high - Math.max(c.open, c.close);
-            const wickConfirm = isBuy ? lowerWick / range >= 0.3 : upperWick / range >= 0.3;
+            const rejWickRatio = (isBuy ? lowerWick : upperWick) / range;
+            const wickConfirm = rejWickRatio >= 0.36 && conviction.closeLocation >= 0.65;
+            const trueBodyOrPin = isBuy
+              ? c.close > c.open || (rejWickRatio >= 0.48 && conviction.closeLocation >= 0.72)
+              : c.close < c.open || (rejWickRatio >= 0.48 && conviction.closeLocation >= 0.72);
             const directionalClose = isBuy
-              ? c.close >= zone.upper - safeAtr * 0.08 && (c.close > c.open || wickConfirm)
-              : c.close <= zone.lower + safeAtr * 0.08 && (c.close < c.open || wickConfirm);
+              ? c.close >= zone.upper - safeAtr * 0.08 && trueBodyOrPin
+              : c.close <= zone.lower + safeAtr * 0.08 && trueBodyOrPin;
             const paOk =
               !config.requirePaConfirmationOnRetest ||
               Boolean(paMatch) ||
-              (conviction.closeLocation >= 0.6 && (conviction.bodyRatio >= 0.38 || wickConfirm));
+              wickConfirm;
             const barTrend = computeCausalBarTrend(closedCandles, i, mtfConsensus, lastClosedIdx);
             const chopBlocked = isLowEfficiencyChop(closedCandles, i, volRatio);
 
@@ -1291,8 +1310,6 @@ export function evaluateBreakoutRetestSystem(
         if (!shouldIncludeForAlert(levelStrength, bounceDir, barTrend)) continue;
         const bc = closedCandles[bIdx];
         const bRange = Math.max(1e-8, bc.high - bc.low);
-        const lowerWick = Math.min(bc.open, bc.close) - bc.low;
-        const upperWick = bc.high - Math.max(bc.open, bc.close);
         const paMatch = findMatchingPaPattern(closedCandles, bIdx, bounceDir, candlestickPatterns);
         const conviction = getCandleConviction(bc, bounceDir);
         const avgVol = getAvgVolume(bIdx);
@@ -1312,13 +1329,13 @@ export function evaluateBreakoutRetestSystem(
               bc.close > bc.open &&
               bc.close > zone.upper &&
               conviction.hasStrongConviction &&
-              (isSweepReclaim || lowerWick / bRange >= 0.36 || Boolean(paMatch))
+              (isSweepReclaim || Boolean(paMatch))
             : bc.high >= zone.lower - retestTol * 0.4 &&
               bc.high <= zone.upper + safeAtr * 1.1 &&
               bc.close < bc.open &&
               bc.close < zone.lower &&
               conviction.hasStrongConviction &&
-              (isSweepReclaim || upperWick / bRange >= 0.36 || Boolean(paMatch));
+              (isSweepReclaim || Boolean(paMatch));
 
         if (!touchedAndRejected) continue;
 
@@ -1467,9 +1484,6 @@ export function evaluateBreakoutRetestSystem(
         const barTrend = computeCausalBarTrend(closedCandles, bIdx, mtfConsensus, lastClosedIdx);
         if (!shouldIncludeForAlert(levelStrength, bounceDirHist, barTrend)) continue;
 
-        const bRange = Math.max(1e-8, bc.high - bc.low);
-        const lowerWick = Math.min(bc.open, bc.close) - bc.low;
-        const upperWick = bc.high - Math.max(bc.open, bc.close);
         const paMatch = findMatchingPaPattern(closedCandles, bIdx, bounceDirHist, candlestickPatterns);
         const conviction = getCandleConviction(bc, bounceDirHist);
         const avgVol = getAvgVolume(bIdx);
@@ -1489,13 +1503,13 @@ export function evaluateBreakoutRetestSystem(
               bc.close > bc.open &&
               bc.close > zone.upper &&
               conviction.hasStrongConviction &&
-              (isSweepReclaim || lowerWick / bRange >= 0.36 || Boolean(paMatch))
+              (isSweepReclaim || Boolean(paMatch))
             : bc.high >= zone.lower - retestTol * 0.4 &&
               bc.high <= zone.upper + safeAtr * 1.1 &&
               bc.close < bc.open &&
               bc.close < zone.lower &&
               conviction.hasStrongConviction &&
-              (isSweepReclaim || upperWick / bRange >= 0.36 || Boolean(paMatch));
+              (isSweepReclaim || Boolean(paMatch));
 
         if (!touchedAndRejected) continue;
         lastHistBounceIdx = bIdx;

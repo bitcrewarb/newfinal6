@@ -1632,16 +1632,26 @@ export class TerminalRuntime {
     });
   }
 
-  public async getAdvancedSRReport(symbol: InstrumentSymbol, timeframe: Timeframe, force = false) {
+  public async getAdvancedSRReport(
+    symbol: InstrumentSymbol,
+    timeframe: Timeframe,
+    force = false,
+    includeCausalBacktest = true
+  ) {
     const mtfList: Timeframe[] = getAdaptiveMtfLaneTimeframes(timeframe);
     const uniqueTfs = Array.from(new Set<Timeframe>([timeframe, ...mtfList]));
 
-    const snaps = await Promise.all(
-      uniqueTfs.map(async (tf) => ({
-        timeframe: tf,
-        snapshot: await this.getSnapshot(symbol, tf, force && tf === timeframe).catch(() => null),
-      }))
-    );
+    const [snaps, dailyCandles] = await Promise.all([
+      Promise.all(
+        uniqueTfs.map(async (tf) => ({
+          timeframe: tf,
+          snapshot: await this.getSnapshot(symbol, tf, force && tf === timeframe).catch(() => null),
+        }))
+      ),
+      timeframe === '1D'
+        ? Promise.resolve<Candle[]>([])
+        : this.marketData.ensureHistory(symbol, '1D', false).catch(() => []),
+    ]);
 
     const activeSnapshot =
       snaps.find((s) => s.timeframe === timeframe)?.snapshot ??
@@ -1650,7 +1660,9 @@ export class TerminalRuntime {
     const report = buildAdvancedSRReport({
       activeSnapshot,
       mtfSnapshots: snaps.filter((s) => mtfList.includes(s.timeframe)),
+      dailyCandles,
       smartAlertConfig: this.smartAlertManager.getConfig(),
+      includeCausalBacktest,
     });
 
     this.lastSmartAlertEvalAt.set(`${symbol}:${timeframe}`, Date.now());
@@ -1704,15 +1716,17 @@ export class TerminalRuntime {
     this.srBackgroundScanInFlight = true;
     try {
       const monitoredTfs = this.srSheetSync.getMonitoredTimeframes();
+      // Scan 4H alongside configured Sheet timeframes (5m, 15m, 1H) so 4H alerts & Live Ledger stay synced 24/7
+      const backgroundScanTfs = Array.from(new Set<Timeframe>([...monitoredTfs, '4H']));
       for (const inst of INSTRUMENTS) {
         for (const htf of ['1D', '4H'] as const) {
           if (!this.snapshotCache.has(`${inst.symbol}:${htf}`)) {
             await this.getSnapshot(inst.symbol, htf, false).catch(() => null);
           }
         }
-        for (const tf of monitoredTfs) {
+        for (const tf of backgroundScanTfs) {
           try {
-            await this.getAdvancedSRReport(inst.symbol, tf, false);
+            await this.getAdvancedSRReport(inst.symbol, tf, false, false);
           } catch {
             // Skip transient market feed error on individual instrument/timeframe
           }
@@ -1791,6 +1805,7 @@ export class TerminalRuntime {
       activeSnapshot,
       mtfSnapshots,
       smartAlertConfig: this.smartAlertManager.getConfig(),
+      includeCausalBacktest: false,
     });
     this.reconcileSmartSetups(
       activeSnapshot.symbol,

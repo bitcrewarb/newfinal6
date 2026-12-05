@@ -766,38 +766,25 @@ export function SupportResistancePage({
     [scopedSmartAlerts, effectiveAlertTab, setupPassesQualityFilter]
   );
 
-  const simpleUnifiedHistory = useMemo(() => {
-    const liveScoped = historyAllMarkets
-      ? srSignalHistory
-      : srSignalHistory.filter((r) => r.symbol === symbol && r.timeframe === timeframe);
-    const merged: SRSignalHistoryRecord[] = [...liveScoped];
-    if (!historyAllMarkets && activeReport?.historicalSignals) {
-      for (const replayRec of activeReport.historicalSignals) {
-        const dup = merged.some(
-          (existing) =>
-            existing.dedupeKey === replayRec.dedupeKey ||
-            (existing.symbol === replayRec.symbol &&
-              existing.timeframe === replayRec.timeframe &&
-              existing.direction === replayRec.direction &&
-              Math.abs(existing.entryTime - replayRec.entryTime) <= 120_000)
-        );
-        if (!dup) merged.push(replayRec);
-      }
-    }
-    return merged
+  const backtestHistoryRecords = useMemo(() => {
+    const list = activeReport?.historicalSignals ?? [];
+    return [...list]
       .filter((r) => r.outcome !== 'EXPIRED')
       .sort((a, b) => b.entryTime - a.entryTime);
-  }, [historyAllMarkets, srSignalHistory, symbol, timeframe, activeReport]);
+  }, [activeReport]);
 
-  const rawHistoryList = useMemo(() => {
-    if (isSimple) return simpleUnifiedHistory;
-    if (historySourceTab === 'chart_replay') {
-      return activeReport?.historicalSignals ?? [];
-    }
-    return historyAllMarkets
+  const liveLedgerRecords = useMemo(() => {
+    const scoped = historyAllMarkets
       ? srSignalHistory
       : srSignalHistory.filter((r) => r.symbol === symbol && r.timeframe === timeframe);
-  }, [isSimple, simpleUnifiedHistory, historySourceTab, activeReport, historyAllMarkets, srSignalHistory, symbol, timeframe]);
+    return [...scoped]
+      .filter((r) => r.outcome !== 'EXPIRED')
+      .sort((a, b) => b.entryTime - a.entryTime);
+  }, [historyAllMarkets, srSignalHistory, symbol, timeframe]);
+
+  const rawHistoryList = useMemo(() => {
+    return historySourceTab === 'chart_replay' ? backtestHistoryRecords : liveLedgerRecords;
+  }, [historySourceTab, backtestHistoryRecords, liveLedgerRecords]);
 
   const filteredHistoryRecords = useMemo(() => {
     return rawHistoryList.filter((rec) => {
@@ -816,7 +803,7 @@ export function SupportResistancePage({
     const scope = aPlusOnly
       ? rawHistoryList.filter((r) => (isSimple ? isStrictAPlusSRRecord(r) : r.isAPlus))
       : rawHistoryList;
-    if (!isSimple && historySourceTab === 'chart_replay' && !aPlusOnly && activeReport?.historicalAccuracy) {
+    if (historySourceTab === 'chart_replay' && !aPlusOnly && activeReport?.historicalAccuracy) {
       return activeReport.historicalAccuracy;
     }
     return computeSRAccuracyStats(scope);
@@ -2352,7 +2339,7 @@ export function SupportResistancePage({
           isSimple={isSimple}
         />
 
-        {/* Block 4: One Simple Results Table (Unified in Simple View, Split Replay + Ledger in Pro View) */}
+        {/* Block 4: Cleanly Separated S&R Causal Backtest & Live Forward Ledger */}
         <section className="border border-[#222938] bg-[#12161F] p-4 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#222938] pb-3">
             <div className="flex flex-wrap items-center gap-3">
@@ -2360,50 +2347,54 @@ export function SupportResistancePage({
                 <Target className="h-4 w-4 text-[#0ECB81]" />
                 <div>
                   <h2 className="text-sm font-semibold text-[#E6EDF3]">
-                    {isSimple
-                      ? 'Signal Results (Win / Loss Tracker)'
-                      : 'S&R Signal History & Verified Accuracy'}
+                    {historySourceTab === 'chart_replay'
+                      ? isSimple
+                        ? 'S&R Backtest (100% Causal · Zero Look-Ahead)'
+                        : 'S&R-Only Walk-Forward Backtest (100% Causal)'
+                      : isSimple
+                        ? 'Saved Live Signals (Forward Tracker)'
+                        : 'Saved Live Forward Ledger (Real-Time Triggers)'}
                   </h2>
                   <p className="text-[11px] text-[#8B949E]">
-                    {isSimple
-                      ? 'Every confirmed BUY/SELL signal on this market and whether it hit Target or Stop Loss'
-                      : historySourceTab === 'chart_replay'
-                        ? 'Back-projected historical replay across current chart candles & zones (isolated from the forward Live Ledger)'
-                        : 'Forward-tracked live Stage 3 BUY/SELL setups graded strictly on closed candles (excluding Watch alerts)'}
+                    {historySourceTab === 'chart_replay'
+                      ? 'Pure Support & Resistance walk-forward test: every bar only sees levels & trend known up to that candle (no trendlines, no future bias).'
+                      : 'Real-time live Stage 3 BUY/SELL signals saved as candles close (completely separate from simulated backtest).'}
                   </p>
                 </div>
               </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              {!isSimple && (
-                <div className="flex items-center gap-1 border border-[#222938] bg-[#0B0E14] p-0.5 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => setHistorySourceTab('chart_replay')}
-                    className={`px-2.5 py-1 font-medium whitespace-nowrap shrink-0 cursor-pointer ${
-                      historySourceTab === 'chart_replay'
-                        ? 'bg-[#1C2638] text-[#38BDF8]'
-                        : 'text-[#8B949E] hover:text-white'
-                    }`}
-                  >
-                    Chart Replay (Current Zones) ({activeReport?.historicalSignals?.length ?? 0})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setHistorySourceTab('live_ledger')}
-                    className={`px-2.5 py-1 font-medium whitespace-nowrap shrink-0 cursor-pointer ${
-                      historySourceTab === 'live_ledger'
-                        ? 'bg-[#1C2638] text-[#0ECB81]'
-                        : 'text-[#8B949E] hover:text-white'
-                    }`}
-                  >
-                    Saved Live Ledger ({srSignalHistory.length})
-                  </button>
-                </div>
-              )}
+              <div className="flex items-center gap-1 border border-[#222938] bg-[#0B0E14] p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setHistorySourceTab('chart_replay')}
+                  className={`px-2.5 py-1 font-medium whitespace-nowrap shrink-0 cursor-pointer ${
+                    historySourceTab === 'chart_replay'
+                      ? 'bg-[#1C2638] text-[#38BDF8]'
+                      : 'text-[#8B949E] hover:text-white'
+                  }`}
+                >
+                  {isSimple
+                    ? `S&R Backtest (${backtestHistoryRecords.length})`
+                    : `S&R Backtest · Causal (${backtestHistoryRecords.length})`}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHistorySourceTab('live_ledger')}
+                  className={`px-2.5 py-1 font-medium whitespace-nowrap shrink-0 cursor-pointer ${
+                    historySourceTab === 'live_ledger'
+                      ? 'bg-[#1C2638] text-[#0ECB81]'
+                      : 'text-[#8B949E] hover:text-white'
+                  }`}
+                >
+                  {isSimple
+                    ? `Live Signals (${srSignalHistory.length})`
+                    : `Live Forward Ledger (${srSignalHistory.length})`}
+                </button>
+              </div>
 
-              {(isSimple || historySourceTab === 'live_ledger') && (
+              {historySourceTab === 'live_ledger' && (
                 <>
                   <button
                     type="button"
@@ -2433,9 +2424,12 @@ export function SupportResistancePage({
 
           {isSimple && activeAccuracyStats.totalSignals > 0 && (
             <div className="border border-[#222938] bg-[#0B0E14] px-3.5 py-2.5 text-xs text-[#C9D1D9]">
+              <span className="mr-2 inline-block border border-[#222938] px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-[#38BDF8]">
+                {historySourceTab === 'chart_replay' ? 'Causal S&R Backtest' : 'Live Forward'}
+              </span>
               {activeAccuracyStats.closedSignals > 0 ? (
                 <span>
-                  Out of <strong className="text-[#E6EDF3]">{activeAccuracyStats.closedSignals}</strong> finished signals on this chart,{' '}
+                  Out of <strong className="text-[#E6EDF3]">{activeAccuracyStats.closedSignals}</strong> finished signals,{' '}
                   <strong className="text-[#0ECB81]">{activeAccuracyStats.tp1Wins}</strong> hit Target 1 (
                   <strong className="text-[#0ECB81]">{activeAccuracyStats.winRate.toFixed(1)}% win rate</strong>) · Average gain{' '}
                   <strong className={activeAccuracyStats.avgRealizedR >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'}>

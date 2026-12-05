@@ -299,14 +299,30 @@ describe('SRGoogleSheetSyncService', () => {
       entryTime: 1733270700000, // 5 minutes later, same price level
     });
 
-    const readyKeys = new Set([lowRrRecord.dedupeKey, sig5m.dedupeKey, sig15mPeer.dedupeKey]);
-    const res = await service.syncNow([lowRrRecord, sig5m, sig15mPeer], readyKeys);
+    const sig4hExcluded = makeRecord({
+      id: 'sig-4h-excluded',
+      dedupeKey: 'XAUUSD:4H:z9:SELL:RETEST_CONFIRMED:250',
+      symbol: 'XAUUSD',
+      timeframe: '4H',
+      direction: 'SELL',
+      confluenceScore: 95,
+      riskRewardRatio: 2.2,
+      entryTime: 1733271000000,
+    });
+
+    const readyKeys = new Set([
+      lowRrRecord.dedupeKey,
+      sig5m.dedupeKey,
+      sig15mPeer.dedupeKey,
+      sig4hExcluded.dedupeKey,
+    ]);
+    const res = await service.syncNow([lowRrRecord, sig5m, sig15mPeer, sig4hExcluded], readyKeys);
     expect(res.ok).toBe(true);
     expect(res.syncedCount).toBe(1);
     const sentBody = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body ?? '{}')) as {
       rows: Array<{ signalId: string }>;
     };
-    // lowRrRecord skipped (<1.5 R:R), and between 5m and 15m peer only the higher-quality 15m setup syncs
+    // lowRrRecord skipped (<1.5 R:R), 4H excluded by 5m/15m/1H Sheet filter, and only higher-quality 15m peer syncs
     expect(sentBody.rows.map((r) => r.signalId)).toEqual([sig15mPeer.dedupeKey]);
   });
 });

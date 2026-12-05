@@ -22,6 +22,8 @@ import type {
   VolumeProfileData,
 } from '../../shared/types/index.ts';
 import { evaluateBreakoutRetestSystem } from '../breakout-retest/index.ts';
+import { runCausalSRBacktest } from '../sr-signals/causal-backtest.ts';
+import { computeSRAccuracyStats } from '../sr-signals/history.ts';
 
 interface RawConfluenceCandidate {
   price: number;
@@ -639,9 +641,17 @@ function htfSourceForTf(tf: Timeframe): SRConfluenceSource | null {
 export function buildAdvancedSRReport(params: {
   activeSnapshot: AnalysisSnapshot;
   mtfSnapshots: Array<{ timeframe: Timeframe; snapshot: AnalysisSnapshot | null }>;
+  dailyCandles?: Candle[];
   smartAlertConfig?: SmartAlertConfig;
+  includeCausalBacktest?: boolean;
 }): AdvancedSRReport {
-  const { activeSnapshot, mtfSnapshots, smartAlertConfig } = params;
+  const {
+    activeSnapshot,
+    mtfSnapshots,
+    dailyCandles = [],
+    smartAlertConfig,
+    includeCausalBacktest = true,
+  } = params;
   const { symbol, timeframe, candles, atr, sessionAnchors } = activeSnapshot;
   const currentPrice =
     activeSnapshot.quote?.price && activeSnapshot.quote.price > 0
@@ -1500,6 +1510,30 @@ export function buildAdvancedSRReport(params: {
     config: smartAlertConfig,
   });
 
+  const resolvedDailyCandles =
+    dailyCandles.length > 0
+      ? dailyCandles
+      : timeframe === '1D'
+        ? candles
+        : mtfSnapshots.find((m) => m.timeframe === '1D')?.snapshot?.candles ?? [];
+
+  const causalBacktest = includeCausalBacktest
+    ? runCausalSRBacktest({
+        symbol,
+        timeframe,
+        candles,
+        dailyCandles: resolvedDailyCandles,
+        mtfCandles: mtfSnapshots
+          .filter((m) => m.snapshot && m.snapshot.candles.length > 0)
+          .map((m) => ({
+            timeframe: m.timeframe,
+            candles: m.snapshot!.candles,
+          })),
+        config: smartAlertConfig,
+        maxRecords: 80,
+      })
+    : null;
+
   return {
     symbol,
     timeframe,
@@ -1532,8 +1566,8 @@ export function buildAdvancedSRReport(params: {
     breakoutRetestMarkers: breakoutRetest.markers,
     trendlineConfluences: breakoutRetest.trendlineConfluences,
     smartSetups: breakoutRetest.setups,
-    historicalSignals: breakoutRetest.historicalSignals,
-    historicalAccuracy: breakoutRetest.historicalAccuracy,
+    historicalSignals: causalBacktest ? causalBacktest.signals : [],
+    historicalAccuracy: causalBacktest ? causalBacktest.accuracy : computeSRAccuracyStats([]),
     generatedAt: Date.now(),
   };
 }

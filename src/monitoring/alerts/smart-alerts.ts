@@ -137,6 +137,12 @@ export class SmartAlertManager {
     return Math.max(expiryMs, tfMs * 4);
   }
 
+  private getRetestExpiryMs(timeframe: Timeframe): number {
+    const expiryMs = Math.max(15, this.config.setupExpiryMinutes) * 60 * 1000;
+    const tfMs = (TIMEFRAME_SECONDS[timeframe] ?? 900) * 1000;
+    return Math.max(expiryMs, tfMs * 6);
+  }
+
   private expireStaleOnLoad(nowMs = Date.now()): void {
     for (const [key, item] of this.alertsByDedupeKey.entries()) {
       if (item.status === 'EXPIRED') continue;
@@ -160,6 +166,23 @@ export class SmartAlertManager {
             updatedAt: nowMs,
             expiredAt: nowMs,
             expiryReason: 'Breakout retest window expired without pullback entry',
+          };
+          this.alertsByDedupeKey.set(key, updated);
+          this.store?.upsertSmartAlert(updated);
+        }
+      } else if (item.stage === 'RETEST_CONFIRMED' && item.status === 'TRIGGERED') {
+        const refMs = getSetupRefTimeMs(item);
+        const failedStrict = this.config.strictAPlusMode !== false && !isStrictAPlusSRSetup(item);
+        const agedOut = nowMs - refMs > this.getRetestExpiryMs(item.timeframe);
+        if (failedStrict || agedOut) {
+          const updated: SmartTradeSetupAlert = {
+            ...item,
+            status: 'EXPIRED',
+            updatedAt: nowMs,
+            expiredAt: nowMs,
+            expiryReason: failedStrict
+              ? 'Filtered by Strict A+ Accuracy Mode'
+              : 'Trade entry window expired',
           };
           this.alertsByDedupeKey.set(key, updated);
           this.store?.upsertSmartAlert(updated);
@@ -278,7 +301,6 @@ export class SmartAlertManager {
 
     const notifications: SmartAlertSyncResult['newlyTriggeredNotifications'] = [];
     let changed = false;
-    const expiryMs = Math.max(15, this.config.setupExpiryMinutes) * 60 * 1000;
 
     const isNearEntry = (a: SmartTradeSetupAlert, b: SmartTradeSetupAlert) =>
       Math.abs(a.entryPrice - b.entryPrice) <=
@@ -435,6 +457,46 @@ export class SmartAlertManager {
                   : hitSl
                     ? 'Stop-loss hit'
                     : 'Missed (Price Moved)',
+          };
+          this.alertsByDedupeKey.set(key, updated);
+          this.store?.upsertSmartAlert(updated);
+          changed = true;
+          continue;
+        }
+      }
+
+      if (existing.stage === 'RETEST_CONFIRMED' && existing.status === 'TRIGGERED') {
+        const failedStrict = this.config.strictAPlusMode !== false && !isStrictAPlusSRSetup(existing);
+        const agedOut = nowMs - getSetupRefTimeMs(existing) > this.getRetestExpiryMs(existing.timeframe);
+        const stillActiveInFreshEval = incomingRetests.some(
+          (s) =>
+            s.dedupeKey === existing.dedupeKey ||
+            (s.direction === existing.direction &&
+              (s.sourceId === existing.sourceId || isNearEntry(existing, s)))
+        );
+        const ezLower = Math.min(existing.entryZone.lower, existing.entryZone.upper);
+        const ezUpper = Math.max(existing.entryZone.lower, existing.entryZone.upper);
+        const priceInsideEntryZone =
+          typeof currentPrice === 'number' &&
+          Number.isFinite(currentPrice) &&
+          currentPrice >= ezLower &&
+          currentPrice <= ezUpper;
+
+        if (failedStrict || agedOut || (!stillActiveInFreshEval && !priceInsideEntryZone)) {
+          const reason = failedStrict
+            ? 'Filtered by Strict A+ Accuracy Mode'
+            : agedOut
+              ? 'Trade entry window expired'
+              : 'Setup invalidated or price left entry zone';
+          const updated: SmartTradeSetupAlert = {
+            ...existing,
+            status: 'EXPIRED',
+            confirmationStatusLabel: !stillActiveInFreshEval && !priceInsideEntryZone
+              ? 'Missed (Price Moved)'
+              : existing.confirmationStatusLabel,
+            updatedAt: nowMs,
+            expiredAt: nowMs,
+            expiryReason: reason,
           };
           this.alertsByDedupeKey.set(key, updated);
           this.store?.upsertSmartAlert(updated);
