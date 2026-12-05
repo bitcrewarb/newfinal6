@@ -14,57 +14,78 @@ import type {
  * displacement breakout + retest detection.
  */
 export function detectTrendlines(
-  candles: Candle[],
+  inputCandles: Candle[],
   swings: SwingPoint[],
   atr: number,
   symbol: InstrumentSymbol,
   timeframe: Timeframe,
   settings: TechnicalSettings
 ): Trendline[] {
+  const candles = inputCandles.filter((c) => c.isClosed);
   if (candles.length < 30) return [];
 
   const safeAtr = Math.max(1e-8, atr);
   const tol = Math.max(1e-8, safeAtr * Math.max(0.18, settings.zoneTouchToleranceAtr));
   const lastIdx = candles.length - 1;
-  const lastCandle = candles[lastIdx];
   const minPivotSep = 8;
+  const confirmBars = Math.max(1, settings.pivotConfirmationCandles);
+  const leftBars = Math.max(2, settings.swingSensitivity);
+  const closedIdxByTime = new Map<number, number>();
+  for (let i = 0; i < candles.length; i++) {
+    closedIdxByTime.set(candles[i].time, i);
+  }
 
-  // Gather confirmed swings (external prioritized + recent major internal swings)
+  // Gather confirmed swings strictly mapped onto closed candle indices
   const buildCandidatePivots = (kind: 'low' | 'high'): SwingPoint[] => {
     const byIdx = new Map<number, SwingPoint>();
     for (const s of swings) {
       if (s.kind !== kind || s.confirmationStatus !== 'confirmed') continue;
-      if (s.candleIndex < 0 || s.candleIndex >= candles.length) continue;
-      if (s.scope === 'external' || lastIdx - s.candleIndex <= 140) {
-        byIdx.set(s.candleIndex, s);
+      const mappedIdx = closedIdxByTime.get(s.candleTime) ?? s.candleIndex;
+      if (mappedIdx < 0 || mappedIdx > lastIdx) continue;
+      if (s.confirmationTime !== null && s.confirmationTime > candles[lastIdx].time) continue;
+      if (s.scope === 'external' || lastIdx - mappedIdx <= 140) {
+        byIdx.set(mappedIdx, { ...s, candleIndex: mappedIdx });
       }
     }
 
-    // Ensure outer global extreme inside the lookback window is represented
+    // Ensure outer global extreme inside the lookback window obeys the same confirmation delay
+    const minConfirmOffset = Math.max(confirmBars, leftBars);
     const lookbackStart = Math.max(0, candles.length - 220);
-    let extIdx = lookbackStart;
-    for (let i = lookbackStart + 1; i <= lastIdx - 3; i++) {
-      if (kind === 'low' ? candles[i].low < candles[extIdx].low : candles[i].high > candles[extIdx].high) {
-        extIdx = i;
+    const maxExtIdx = lastIdx - confirmBars;
+    if (maxExtIdx > lookbackStart) {
+      let extIdx = lookbackStart;
+      for (let i = lookbackStart + 1; i <= maxExtIdx; i++) {
+        if (kind === 'low' ? candles[i].low < candles[extIdx].low : candles[i].high > candles[extIdx].high) {
+          extIdx = i;
+        }
       }
-    }
-    if (!byIdx.has(extIdx) && candles[extIdx]?.isClosed) {
-      byIdx.set(extIdx, {
-        id: `${symbol}:${timeframe}:ext:${kind}:${candles[extIdx].time}`,
-        symbol,
-        timeframe,
-        kind,
-        scope: 'external',
-        structureLabel: kind === 'low' ? 'LL' : 'HH',
-        price: kind === 'low' ? candles[extIdx].low : candles[extIdx].high,
-        candleTime: candles[extIdx].time,
-        candleIndex: extIdx,
-        formationTime: candles[extIdx].time,
-        confirmationTime: candles[Math.min(lastIdx, extIdx + 3)].time,
-        detectionTime: candles[Math.min(lastIdx, extIdx + 3)].time,
-        invalidationTime: null,
-        confirmationStatus: 'confirmed',
-      });
+      const hasRightConfirm = lastIdx - extIdx >= minConfirmOffset || (
+        lastIdx - extIdx >= confirmBars &&
+        Array.from({ length: confirmBars }, (_, k) => k + 1).every((off) =>
+          kind === 'low'
+            ? candles[extIdx + off].low >= candles[extIdx].low
+            : candles[extIdx + off].high <= candles[extIdx].high
+        )
+      );
+      if (!byIdx.has(extIdx) && hasRightConfirm && candles[extIdx]?.isClosed) {
+        const confIdx = Math.min(lastIdx, extIdx + confirmBars);
+        byIdx.set(extIdx, {
+          id: `${symbol}:${timeframe}:ext:${kind}:${candles[extIdx].time}`,
+          symbol,
+          timeframe,
+          kind,
+          scope: 'external',
+          structureLabel: kind === 'low' ? 'LL' : 'HH',
+          price: kind === 'low' ? candles[extIdx].low : candles[extIdx].high,
+          candleTime: candles[extIdx].time,
+          candleIndex: extIdx,
+          formationTime: candles[extIdx].time,
+          confirmationTime: candles[confIdx].time,
+          detectionTime: candles[confIdx].time,
+          invalidationTime: null,
+          confirmationStatus: 'confirmed',
+        });
+      }
     }
 
     return Array.from(byIdx.values())
@@ -112,7 +133,9 @@ export function detectTrendlines(
       }
     }
 
-    // 2. Trace spaced reaction touches & decisive displacement breakout after p2
+    // 2. Trace spaced reaction touches & decisive displacement breakout STRICTLY after p2 is confirmed
+    const p2ConfirmTime =
+      p2.confirmationTime ?? candles[Math.min(lastIdx, p2.candleIndex + confirmBars)].time;
     const touchTimes: number[] = [p1.candleTime, p2.candleTime];
     const touchIndices: number[] = [p1.candleIndex, p2.candleIndex];
     const touchErrors: number[] = [0, 0];
@@ -136,7 +159,7 @@ export function detectTrendlines(
             ? c.close < linePrice - tol * 0.55
             : c.close > linePrice + tol * 0.55;
 
-        if (i > p2.candleIndex && isBeyond) {
+        if (i > p2.candleIndex && c.time >= p2ConfirmTime && isBeyond) {
           consecutiveBeyond++;
           const strongBodyBreak =
             (kind === 'bullish_support'

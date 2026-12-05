@@ -1,3 +1,4 @@
+import { areCorrelatedInstruments } from '../../analysis/sr-signals/edge-filters.ts';
 import {
   buildSRSignalRecordFromSetup,
   computeSRAccuracyStats,
@@ -29,10 +30,20 @@ export interface SRSignalHistoryFilter {
   limit?: number;
 }
 
-const CROSS_TF_HISTORY_LOCK_MS = 35 * 60 * 1000;
+const CROSS_TF_HISTORY_LOCK_MS = 60 * 60 * 1000;
+const CORRELATED_PAIR_HISTORY_LOCK_MS = 30 * 60 * 1000;
 
 function isNearDuplicateSRRecord(a: SRSignalHistoryRecord, b: SRSignalHistoryRecord): boolean {
-  if (a.symbol !== b.symbol || a.direction !== b.direction) {
+  if (a.direction !== b.direction) {
+    return false;
+  }
+  if (areCorrelatedInstruments(a.symbol, b.symbol)) {
+    if (a.outcomeSource === 'candle_replay' || b.outcomeSource === 'candle_replay') {
+      return false;
+    }
+    return Math.abs(a.entryTime - b.entryTime) <= CORRELATED_PAIR_HISTORY_LOCK_MS;
+  }
+  if (a.symbol !== b.symbol) {
     return false;
   }
   const riskA = Math.abs(a.entryPrice - a.stopLoss);
@@ -51,7 +62,7 @@ function isNearDuplicateSRRecord(a: SRSignalHistoryRecord, b: SRSignalHistoryRec
     return Math.abs(a.entryPrice - b.entryPrice) <= priceTol;
   }
 
-  // Cross-timeframe duplicate lock (~30 min window across 5m/15m/1H on the same price level)
+  // Cross-timeframe duplicate lock (60m window across 5m/15m/1H on the same price level)
   if (a.outcomeSource === 'candle_replay' || b.outcomeSource === 'candle_replay') {
     return false;
   }
@@ -204,7 +215,7 @@ export class SRSignalHistoryManager {
         const existing = this.recordsByDedupeKey.get(nearKey)!;
         if (
           existing.outcome === 'OPEN' &&
-          existing.timeframe !== rec.timeframe &&
+          (existing.timeframe !== rec.timeframe || existing.symbol !== rec.symbol) &&
           srRecordPriority(rec) > srRecordPriority(existing)
         ) {
           this.recordsByDedupeKey.delete(nearKey);

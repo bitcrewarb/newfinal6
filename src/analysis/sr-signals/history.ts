@@ -8,6 +8,7 @@ import type {
   SRSignalSetupKind,
   SmartTradeSetupAlert,
 } from '../../shared/types/index.ts';
+import { computeSetupCostR } from './edge-filters.ts';
 
 function round2(n: number): number {
   return Number.isFinite(n) ? Number(n.toFixed(2)) : 0;
@@ -34,6 +35,7 @@ export function isMtfAlignedForSetup(
 export function isAPlusSRSetup(setup: SmartTradeSetupAlert): boolean {
   if (setup.stage !== 'RETEST_CONFIRMED') return false;
   if (setup.levelStrength !== 'Strong') return false;
+  if (setup.levelTier === 'B' || setup.levelTier === 'C') return false;
   if (!isMtfAlignedForSetup(setup.direction, setup.mtfTrend)) return false;
   if (!setup.paPattern) return false;
   if (setup.obstructionWarning) return false;
@@ -47,6 +49,7 @@ export function isStrictAPlusSRSetup(setup: SmartTradeSetupAlert): boolean {
 
 export function isStrictAPlusSRRecord(rec: SRSignalHistoryRecord): boolean {
   if (rec.levelStrength !== 'Strong') return false;
+  if (rec.levelTier === 'B' || rec.levelTier === 'C') return false;
   if (!rec.mtfAligned) return false;
   if (!rec.paPattern) return false;
   if (!rec.clearToTp1) return false;
@@ -62,6 +65,10 @@ export function buildSRSignalRecordFromSetup(
   const mtfAligned = isMtfAlignedForSetup(setup.direction, setup.mtfTrend);
   const clearToTp1 = !setup.obstructionWarning;
   const isAPlus = isAPlusSRSetup(setup);
+  const estimatedCostR =
+    typeof setup.estimatedCostR === 'number' && Number.isFinite(setup.estimatedCostR)
+      ? setup.estimatedCostR
+      : computeSetupCostR(setup.symbol, setup.entryPrice, setup.stopLoss);
 
   return {
     id: `srhist:${setup.dedupeKey}`,
@@ -102,6 +109,10 @@ export function buildSRSignalRecordFromSetup(
     maxFavorableR: 0,
     maxAdverseR: 0,
     barsToOutcome: null,
+    barsTracked: 0,
+    estimatedCostR,
+    netRealizedR: null,
+    marketRegime: setup.marketRegime,
     outcomeSource,
     statusLabel: 'Open · Monitoring TP1 & Stop Loss',
   };
@@ -126,7 +137,8 @@ export function isResolvedSignalOutcome(outcome: SRSignalOutcome): boolean {
 export function gradeSRSignalAgainstBar(
   record: SRSignalHistoryRecord,
   bar: Candle,
-  source: SRSignalHistoryRecord['outcomeSource'] = 'live_candle'
+  source: SRSignalHistoryRecord['outcomeSource'] = 'live_candle',
+  options?: { isLiveQuote?: boolean }
 ): { record: SRSignalHistoryRecord; changed: boolean } {
   if (isResolvedSignalOutcome(record.outcome)) {
     return { record, changed: false };
@@ -145,6 +157,10 @@ export function gradeSRSignalAgainstBar(
   const isBuy = record.direction === 'BUY';
   const r1 = Math.max(0.5, Math.abs(record.tp1 - record.entryPrice) / risk);
   const r2 = Math.max(r1, Math.abs(record.tp2 - record.entryPrice) / risk);
+  const costR =
+    typeof record.estimatedCostR === 'number' && Number.isFinite(record.estimatedCostR)
+      ? record.estimatedCostR
+      : computeSetupCostR(record.symbol, record.entryPrice, record.stopLoss);
 
   const barFavR = isBuy
     ? Math.max(0, (bar.high - record.entryPrice) / risk)
@@ -157,7 +173,22 @@ export function gradeSRSignalAgainstBar(
   const nextMae = round2(Math.max(record.maxAdverseR, barAdvR));
 
   const tfMs = (TIMEFRAME_SECONDS[record.timeframe] ?? 900) * 1000;
-  const elapsedBars = Math.max(1, Math.round((barTimeMs - record.entryTime) / tfMs));
+  const prevTracked = typeof record.barsTracked === 'number' && Number.isFinite(record.barsTracked)
+    ? record.barsTracked
+    : 0;
+  const isNewBarTimestamp = prevTracked === 0 || barTimeMs > record.updatedAt;
+  let elapsedBars: number;
+  if (options?.isLiveQuote) {
+    elapsedBars = Math.max(1, prevTracked || 1);
+  } else if (prevTracked > 0) {
+    elapsedBars = isNewBarTimestamp ? prevTracked + 1 : prevTracked;
+  } else {
+    const rawDeltaBars = Math.max(1, Math.round((barTimeMs - record.entryTime) / tfMs));
+    // Guard against market-close/weekend wall-clock gaps (e.g. XAUUSD/XAGUSD 48h weekend close) on a single bar jump
+    const isMarketCloseGap =
+      tfMs < 86_400_000 && barTimeMs - record.entryTime > Math.max(tfMs * 8, 4 * 3_600_000);
+    elapsedBars = isMarketCloseGap ? 1 : rawDeltaBars;
+  }
 
   const touchedSl = isBuy ? bar.low <= record.stopLoss : bar.high >= record.stopLoss;
   const touchedBe = isBuy ? bar.low <= record.entryPrice : bar.high >= record.entryPrice;
@@ -167,6 +198,7 @@ export function gradeSRSignalAgainstBar(
   if (!record.tp1Hit) {
     // Check SL conservatively first before TP1 on an unseen/same candle
     if (touchedSl) {
+      const netR = round2(-1 - costR);
       return {
         changed: true,
         record: {
@@ -176,9 +208,12 @@ export function gradeSRSignalAgainstBar(
           exitTime: barTimeMs,
           exitPrice: record.stopLoss,
           realizedR: -1,
+          netRealizedR: netR,
+          estimatedCostR: costR,
           maxFavorableR: nextMfe,
           maxAdverseR: Math.max(nextMae, 1),
           barsToOutcome: elapsedBars,
+          barsTracked: elapsedBars,
           outcomeSource: source,
           updatedAt: barTimeMs,
           statusLabel: 'Stop Loss Hit (-1.00R)',
@@ -190,6 +225,7 @@ export function gradeSRSignalAgainstBar(
       // If TP2 is also reached inside this same clean candle (SL wasn't touched)
       if (touchedTp2) {
         const combinedR = round2(0.5 * r1 + 0.5 * r2);
+        const netR = round2(combinedR - costR);
         return {
           changed: true,
           record: {
@@ -201,9 +237,12 @@ export function gradeSRSignalAgainstBar(
             exitTime: barTimeMs,
             exitPrice: record.tp2,
             realizedR: combinedR,
+            netRealizedR: netR,
+            estimatedCostR: costR,
             maxFavorableR: Math.max(nextMfe, round2(r2)),
             maxAdverseR: nextMae,
             barsToOutcome: elapsedBars,
+            barsTracked: elapsedBars,
             outcomeSource: source,
             updatedAt: barTimeMs,
             statusLabel: `Target 2 Hit (+${combinedR.toFixed(2)}R)`,
@@ -212,6 +251,7 @@ export function gradeSRSignalAgainstBar(
       }
 
       const partialR = round2(0.5 * r1);
+      const partialNetR = round2(partialR - costR);
       return {
         changed: true,
         record: {
@@ -220,9 +260,12 @@ export function gradeSRSignalAgainstBar(
           tp1Hit: true,
           tp1HitAt: barTimeMs,
           realizedR: partialR,
+          netRealizedR: partialNetR,
+          estimatedCostR: costR,
           maxFavorableR: Math.max(nextMfe, round2(r1)),
           maxAdverseR: nextMae,
           barsToOutcome: elapsedBars,
+          barsTracked: elapsedBars,
           outcomeSource: source,
           updatedAt: barTimeMs,
           statusLabel: `Target 1 Hit (+${partialR.toFixed(2)}R locked · Runner to TP2)`,
@@ -233,6 +276,7 @@ export function gradeSRSignalAgainstBar(
     // TP1 already secured on an earlier bar — stop moved to breakeven at entryPrice
     if (touchedBe) {
       const securedR = round2(0.5 * r1);
+      const netR = round2(securedR - costR);
       return {
         changed: true,
         record: {
@@ -241,9 +285,12 @@ export function gradeSRSignalAgainstBar(
           exitTime: barTimeMs,
           exitPrice: record.entryPrice,
           realizedR: securedR,
+          netRealizedR: netR,
+          estimatedCostR: costR,
           maxFavorableR: nextMfe,
           maxAdverseR: nextMae,
           barsToOutcome: record.barsToOutcome ?? elapsedBars,
+          barsTracked: elapsedBars,
           outcomeSource: source,
           updatedAt: barTimeMs,
           statusLabel: `TP1 Won (+${securedR.toFixed(2)}R · Remainder at BE)`,
@@ -253,6 +300,7 @@ export function gradeSRSignalAgainstBar(
 
     if (touchedTp2) {
       const combinedR = round2(0.5 * r1 + 0.5 * r2);
+      const netR = round2(combinedR - costR);
       return {
         changed: true,
         record: {
@@ -262,9 +310,12 @@ export function gradeSRSignalAgainstBar(
           exitTime: barTimeMs,
           exitPrice: record.tp2,
           realizedR: combinedR,
+          netRealizedR: netR,
+          estimatedCostR: costR,
           maxFavorableR: Math.max(nextMfe, round2(r2)),
           maxAdverseR: nextMae,
           barsToOutcome: elapsedBars,
+          barsTracked: elapsedBars,
           outcomeSource: source,
           updatedAt: barTimeMs,
           statusLabel: `Target 2 Hit (+${combinedR.toFixed(2)}R)`,
@@ -272,8 +323,12 @@ export function gradeSRSignalAgainstBar(
       };
     }
 
-    if (elapsedBars >= 72) {
+    if (!options?.isLiveQuote && elapsedBars >= 72) {
       const securedR = round2(0.5 * r1);
+      const mtmRunnerR = isBuy
+        ? (bar.close - record.entryPrice) / risk
+        : (record.entryPrice - bar.close) / risk;
+      const netTimeoutR = round2(0.5 * r1 + 0.5 * Math.max(0, Math.min(r2, mtmRunnerR)) - costR);
       return {
         changed: true,
         record: {
@@ -282,9 +337,12 @@ export function gradeSRSignalAgainstBar(
           exitTime: barTimeMs,
           exitPrice: record.entryPrice,
           realizedR: securedR,
+          netRealizedR: netTimeoutR,
+          estimatedCostR: costR,
           maxFavorableR: nextMfe,
           maxAdverseR: nextMae,
           barsToOutcome: record.barsToOutcome ?? elapsedBars,
+          barsTracked: elapsedBars,
           outcomeSource: source,
           updatedAt: barTimeMs,
           statusLabel: `TP1 Won (+${securedR.toFixed(2)}R · Runner Timed Out)`,
@@ -293,7 +351,12 @@ export function gradeSRSignalAgainstBar(
     }
   }
 
-  if (!record.tp1Hit && elapsedBars >= 48) {
+  if (!options?.isLiveQuote && !record.tp1Hit && elapsedBars >= 48) {
+    const rawMtmR = isBuy
+      ? (bar.close - record.entryPrice) / risk
+      : (record.entryPrice - bar.close) / risk;
+    const boundedMtmR = Math.max(-1, Math.min(r1, rawMtmR));
+    const netMtmR = round2(boundedMtmR - costR);
     return {
       changed: true,
       record: {
@@ -302,17 +365,23 @@ export function gradeSRSignalAgainstBar(
         exitTime: barTimeMs,
         exitPrice: bar.close,
         realizedR: 0,
+        netRealizedR: netMtmR,
+        estimatedCostR: costR,
         maxFavorableR: nextMfe,
         maxAdverseR: nextMae,
         barsToOutcome: elapsedBars,
+        barsTracked: elapsedBars,
         outcomeSource: source,
         updatedAt: barTimeMs,
-        statusLabel: 'Expired · Timed Out After 48 Bars',
+        statusLabel: `Expired · 48-Bar Timeout (${netMtmR >= 0 ? '+' : ''}${netMtmR.toFixed(2)}R net)`,
       },
     };
   }
 
-  const mfeChanged = nextMfe !== record.maxFavorableR || nextMae !== record.maxAdverseR;
+  const mfeChanged =
+    nextMfe !== record.maxFavorableR ||
+    nextMae !== record.maxAdverseR ||
+    elapsedBars !== (record.barsTracked ?? 0);
   if (!mfeChanged) return { record, changed: false };
   return {
     changed: true,
@@ -320,6 +389,8 @@ export function gradeSRSignalAgainstBar(
       ...record,
       maxFavorableR: nextMfe,
       maxAdverseR: nextMae,
+      barsTracked: elapsedBars,
+      estimatedCostR: costR,
       updatedAt: barTimeMs,
     },
   };
@@ -363,7 +434,7 @@ export function gradeSRSignalAgainstLivePrice(
     volume: 0,
     isClosed: true,
   };
-  return gradeSRSignalAgainstBar(record, syntheticBar, 'live_quote');
+  return gradeSRSignalAgainstBar(record, syntheticBar, 'live_quote', { isLiveQuote: true });
 }
 
 function isPositiveWin(r: SRSignalHistoryRecord): boolean {
@@ -452,6 +523,41 @@ export function computeSRAccuracyStats(records: SRSignalHistoryRecord[]): SRAccu
   const grossLossR = Math.abs(realizedRs.filter((r) => r < 0).reduce((s, v) => s + v, 0));
   const profitFactor =
     grossLossR > 0 ? round2(grossWinR / grossLossR) : grossWinR > 0 ? round2(grossWinR) : null;
+  const grossTotalR = round2(realizedRs.reduce((s, v) => s + v, 0));
+
+  // Net-of-cost metrics across all resolved trades INCLUDING 48-bar EXPIRED MTM outcomes
+  const netRs = records
+    .filter((r) => r.outcome !== 'OPEN')
+    .map((r) => {
+      if (typeof r.netRealizedR === 'number' && Number.isFinite(r.netRealizedR)) {
+        return r.netRealizedR;
+      }
+      const fallbackCost =
+        typeof r.estimatedCostR === 'number' && Number.isFinite(r.estimatedCostR)
+          ? r.estimatedCostR
+          : computeSetupCostR(r.symbol, r.entryPrice, r.stopLoss);
+      return round2((r.realizedR ?? 0) - fallbackCost);
+    });
+
+  const netAvgRealizedR =
+    netRs.length > 0 ? round2(netRs.reduce((s, v) => s + v, 0) / netRs.length) : 0;
+  const netTotalR = round2(netRs.reduce((s, v) => s + v, 0));
+  const netWinR = netRs.filter((r) => r > 0).reduce((s, v) => s + v, 0);
+  const netLossR = Math.abs(netRs.filter((r) => r < 0).reduce((s, v) => s + v, 0));
+  const netProfitFactor =
+    netLossR > 0 ? round2(netWinR / netLossR) : netWinR > 0 ? round2(netWinR) : null;
+
+  const costVals = records
+    .map((r) =>
+      typeof r.estimatedCostR === 'number' && Number.isFinite(r.estimatedCostR)
+        ? r.estimatedCostR
+        : computeSetupCostR(r.symbol, r.entryPrice, r.stopLoss)
+    )
+    .filter((v) => Number.isFinite(v));
+  const avgEstimatedCostR =
+    costVals.length > 0
+      ? Number((costVals.reduce((s, v) => s + v, 0) / costVals.length).toFixed(3))
+      : 0;
 
   const avgMfeR =
     records.length > 0
@@ -484,6 +590,11 @@ export function computeSRAccuracyStats(records: SRSignalHistoryRecord[]): SRAccu
     lossRate,
     avgRealizedR,
     profitFactor,
+    netAvgRealizedR,
+    netProfitFactor,
+    netTotalR,
+    grossTotalR,
+    avgEstimatedCostR,
     avgMfeR,
     avgMaeR,
     avgBarsToOutcome,

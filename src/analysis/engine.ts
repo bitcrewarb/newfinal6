@@ -50,14 +50,19 @@ export function runDeterministicAnalysis(input: RunAnalysisInput): AnalysisSnaps
     dealingRangeLookback,
   } = input;
 
-  const atr = computeATR(candles, 14);
-  const rawSwings = detectSwingPoints(candles, symbol, timeframe, settings);
-  const breaks = detectBosChoch(candles, rawSwings, symbol, timeframe, settings);
+  const closedCandles = candles.filter((c) => c.isClosed);
+  const structuralCandles = closedCandles.length >= 15 ? closedCandles : candles;
+  const closedDaily = dailyCandles.filter((c) => c.isClosed);
+  const structuralDaily = closedDaily.length >= 3 ? closedDaily : dailyCandles;
+
+  const atr = computeATR(structuralCandles, 14);
+  const rawSwings = detectSwingPoints(structuralCandles, symbol, timeframe, settings);
+  const breaks = detectBosChoch(structuralCandles, rawSwings, symbol, timeframe, settings);
   const marketStructure = buildMarketStructureState(symbol, timeframe, rawSwings, breaks);
 
-  const { sessions, anchors } = analyzeTradingSessions(candles, dailyCandles, symbol);
+  const { sessions, anchors } = analyzeTradingSessions(structuralCandles, structuralDaily, symbol);
   const supportResistance = detectSupportResistanceZones(
-    candles,
+    structuralCandles,
     marketStructure.swings,
     anchors,
     sessions,
@@ -67,7 +72,7 @@ export function runDeterministicAnalysis(input: RunAnalysisInput): AnalysisSnaps
     settings
   );
   const supplyDemand = detectSupplyDemandZones(
-    candles,
+    structuralCandles,
     atr,
     symbol,
     timeframe,
@@ -75,7 +80,7 @@ export function runDeterministicAnalysis(input: RunAnalysisInput): AnalysisSnaps
     settings
   );
   const liquidityPools = detectLiquidityPools(
-    candles,
+    structuralCandles,
     marketStructure.swings,
     anchors,
     atr,
@@ -83,10 +88,10 @@ export function runDeterministicAnalysis(input: RunAnalysisInput): AnalysisSnaps
     timeframe,
     settings
   );
-  const orderBlocks = detectOrderBlocks(candles, breaks, atr, symbol, timeframe, settings);
-  const fairValueGaps = detectFairValueGaps(candles, atr, symbol, timeframe, settings);
+  const orderBlocks = detectOrderBlocks(structuralCandles, breaks, atr, symbol, timeframe, settings);
+  const fairValueGaps = detectFairValueGaps(structuralCandles, atr, symbol, timeframe, settings);
   const trendlines = detectTrendlines(
-    candles,
+    structuralCandles,
     marketStructure.swings,
     atr,
     symbol,
@@ -94,7 +99,7 @@ export function runDeterministicAnalysis(input: RunAnalysisInput): AnalysisSnaps
     settings
   );
   const dealingRange = computeDealingRange(
-    candles,
+    structuralCandles,
     marketStructure.swings,
     symbol,
     timeframe,
@@ -102,14 +107,14 @@ export function runDeterministicAnalysis(input: RunAnalysisInput): AnalysisSnaps
     dealingRangeLookback
   );
   const candlestickPatterns = detectCandlestickPatterns(
-    candles,
+    structuralCandles,
     atr,
     symbol,
     timeframe,
     settings
   );
   const chartPatterns = detectChartPatterns(
-    candles,
+    structuralCandles,
     marketStructure.swings,
     atr,
     symbol,

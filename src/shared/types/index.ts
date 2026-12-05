@@ -2335,6 +2335,33 @@ export interface SetupChecklistItem {
   detail: string;
 }
 
+export type SRMarketContextState =
+  | 'BULLISH_TREND'
+  | 'BEARISH_TREND'
+  | 'RANGING'
+  | 'CONTRACTING'
+  | 'TRANSITIONING';
+
+export interface SRMarketContext {
+  state: SRMarketContextState;
+  bias: 'bullish' | 'bearish' | 'consolidation';
+  contractingApex: {
+    active: boolean;
+    barsToApex: number | null;
+    spreadAtr: number | null;
+    bullLinePrice: number | null;
+    bearLinePrice: number | null;
+  } | null;
+  recentBreak: {
+    type: 'BOS' | 'CHoCH' | 'MSS';
+    direction: 'bullish' | 'bearish';
+    breakTime: number;
+  } | null;
+  adx: number | null;
+  efficiencyRatio: number | null;
+  reasons: string[];
+}
+
 export interface SmartTradeSetupAlert {
   id: string;
   dedupeKey: string;
@@ -2366,10 +2393,13 @@ export interface SmartTradeSetupAlert {
   obstructionWarning?: string | null;
   checklist?: SetupChecklistItem[];
   marketStructureContext: string;
+  marketContextState?: SRMarketContextState;
   mtfTrend: 'bullish' | 'bearish' | 'consolidation';
   paPattern: string | null;
   volumeRatio: number | null;
   hasTrendlineConfluence: boolean;
+  marketRegime?: MarketRegimeType;
+  estimatedCostR?: number;
   breakoutTime: number | null;
   retestTime: number | null;
   detectedAt: number;
@@ -2456,6 +2486,10 @@ export interface SRSignalHistoryRecord {
   maxFavorableR: number;
   maxAdverseR: number;
   barsToOutcome: number | null;
+  barsTracked?: number;
+  estimatedCostR?: number;
+  netRealizedR?: number | null;
+  marketRegime?: MarketRegimeType;
   outcomeSource: 'candle_replay' | 'live_candle' | 'live_quote' | 'pending';
   statusLabel: string;
 }
@@ -2486,6 +2520,11 @@ export interface SRAccuracyStats {
   lossRate: number;
   avgRealizedR: number;
   profitFactor: number | null;
+  netAvgRealizedR?: number;
+  netProfitFactor?: number | null;
+  netTotalR?: number;
+  grossTotalR?: number;
+  avgEstimatedCostR?: number;
   avgMfeR: number;
   avgMaeR: number;
   avgBarsToOutcome: number | null;
@@ -2531,6 +2570,7 @@ export interface AdvancedSRReport {
   fairValueGaps: FairValueGap[];
   sessionAnchors: SessionAnchors;
   marketStructure?: MarketStructureState;
+  marketContext?: SRMarketContext;
   breakoutRetestMarkers: BreakoutRetestMarker[];
   trendlineConfluences: TrendlineSRConfluence[];
   smartSetups: SmartTradeSetupAlert[];

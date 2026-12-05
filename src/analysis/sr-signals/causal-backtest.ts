@@ -20,6 +20,12 @@ import {
   gradeSRSignalAgainstCandles,
   isStrictAPlusSRSetup,
 } from './history.ts';
+import {
+  computeCausalRegimeSeriesSafe,
+  computeCausalStructureTrendSeries,
+  isCostRatioAcceptable,
+  isRegimeCompatibleForSR,
+} from './edge-filters.ts';
 
 export interface CausalSRBacktestInput {
   symbol: InstrumentSymbol;
@@ -168,27 +174,6 @@ function computeCausalAtrSeries(candles: Candle[], period = 14): number[] {
     }
     const denom = Math.min(period, i + 1);
     out[i] = Math.max(candles[i].close * 0.0005, rollingSum / denom);
-  }
-  return out;
-}
-
-function computeCausalEmaTrendSeries(candles: Candle[]): Array<'bullish' | 'bearish' | 'consolidation'> {
-  const out = new Array<'bullish' | 'bearish' | 'consolidation'>(candles.length).fill('consolidation');
-  if (candles.length < 30) return out;
-  const k20 = 2 / 21;
-  const k50 = 2 / 51;
-  let ema20 = candles[0].close;
-  let ema50 = candles[0].close;
-  for (let i = 1; i < candles.length; i++) {
-    const p = candles[i].close;
-    ema20 = p * k20 + ema20 * (1 - k20);
-    ema50 = p * k50 + ema50 * (1 - k50);
-    if (i >= 24) {
-      const slopeRef = candles[Math.max(0, i - 10)].close;
-      if (p > ema20 && ema20 > ema50 && p > slopeRef) out[i] = 'bullish';
-      else if (p < ema20 && ema20 < ema50 && p < slopeRef) out[i] = 'bearish';
-      else out[i] = 'consolidation';
-    }
   }
   return out;
 }
@@ -771,8 +756,11 @@ function buildCausalSRZonesAtBar(params: {
   const separated: AdvancedSRZone[] = [];
   const minAnyDist = Math.max(safePrice * 0.0015, safeAtr * 0.85);
   const minSameKindDist = Math.max(safePrice * 0.0022, safeAtr * 1.15);
+  const minEdgeGap = Math.max(safePrice * 0.0003, safeAtr * 0.12);
   for (const z of zones) {
     const tooClose = separated.some((kept) => {
+      const intervalsOverlap = !(z.lower > kept.upper + minEdgeGap || z.upper < kept.lower - minEdgeGap);
+      if (intervalsOverlap) return true;
       const dist = Math.abs(kept.midpoint - z.midpoint);
       if (dist < minAnyDist) return true;
       if (kept.kind === z.kind && !kept.isFlip && !z.isFlip && dist < minSameKindDist) return true;
@@ -1041,22 +1029,24 @@ export function runCausalSRBacktest(input: CausalSRBacktestInput): CausalSRBackt
   const barSec = TIMEFRAME_SECONDS[timeframe] ?? 900;
 
   const atrSeries = computeCausalAtrSeries(closedCandles, 14);
-  const activeEmaTrendSeries = computeCausalEmaTrendSeries(closedCandles);
   const leftExt = Math.max(2, settings.swingSensitivity);
   const confirmRight = Math.max(1, settings.pivotConfirmationCandles);
   const activeSwings = precomputeCausalSwings(closedCandles, leftExt, confirmRight);
+  const activeTrendSeries = computeCausalStructureTrendSeries(closedCandles, activeSwings);
+  const regimeSeries = closedCandles.length >= 40 ? computeCausalRegimeSeriesSafe(closedCandles) : [];
 
-  // Precompute causal HTF swings and causal HTF EMA trend series
+  // Precompute causal HTF swings and causal HTF BOS/CHoCH+EMA structure trend series
   const laneTfs = getAdaptiveCausalLanes(timeframe);
   const htfPrepared = mtfCandles
     .map((entry) => {
       const closed = entry.candles.filter((c) => c.isClosed);
+      const swings = precomputeCausalSwings(closed, leftExt, confirmRight);
       return {
         timeframe: entry.timeframe,
         tfSec: TIMEFRAME_SECONDS[entry.timeframe] ?? 900,
         candles: closed,
-        trendSeries: computeCausalEmaTrendSeries(closed),
-        swings: precomputeCausalSwings(closed, leftExt, confirmRight),
+        trendSeries: computeCausalStructureTrendSeries(closed, swings),
+        swings,
       };
     })
     .filter((h) => h.candles.length >= 20);
@@ -1113,11 +1103,12 @@ export function runCausalSRBacktest(input: CausalSRBacktestInput): CausalSRBackt
     let bull = 0;
     let bear = 0;
     let availableLanes = 0;
-    let htfAnchorTrend: 'bullish' | 'bearish' | 'consolidation' | null = null;
+    let h1Trend: 'bullish' | 'bearish' | 'consolidation' | null = null;
+    let h4Trend: 'bullish' | 'bearish' | 'consolidation' | null = null;
     for (const laneTf of laneTfs) {
       if (laneTf === timeframe) {
         availableLanes++;
-        const tr = activeEmaTrendSeries[barIdx];
+        const tr = activeTrendSeries[barIdx];
         const w = laneWeight(laneTf);
         if (tr === 'bullish') bull += w;
         else if (tr === 'bearish') bear += w;
@@ -1143,12 +1134,13 @@ export function runCausalSRBacktest(input: CausalSRBacktestInput): CausalSRBackt
         const w = laneWeight(laneTf);
         if (tr === 'bullish') bull += w;
         else if (tr === 'bearish') bear += w;
-        if ((timeframe === '5m' || timeframe === '15m') && (laneTf === '1H' || laneTf === '4H')) {
-          if (tr !== 'consolidation') htfAnchorTrend = tr;
+        if (timeframe === '5m' || timeframe === '15m') {
+          if (laneTf === '1H' && tr !== 'consolidation') h1Trend = tr;
+          if (laneTf === '4H' && tr !== 'consolidation') h4Trend = tr;
         }
       }
     }
-    if (availableLanes === 0) return activeEmaTrendSeries[barIdx];
+    if (availableLanes === 0) return activeTrendSeries[barIdx];
     const rawConsensus: 'bullish' | 'bearish' | 'consolidation' =
       bull >= bear + 1.5
         ? 'bullish'
@@ -1158,7 +1150,11 @@ export function runCausalSRBacktest(input: CausalSRBacktestInput): CausalSRBackt
             ? 'bullish'
             : bear > bull
               ? 'bearish'
-              : activeEmaTrendSeries[barIdx];
+              : activeTrendSeries[barIdx];
+    if ((timeframe === '5m' || timeframe === '15m') && h1Trend && h4Trend && h1Trend !== h4Trend) {
+      return 'consolidation';
+    }
+    const htfAnchorTrend = h4Trend ?? h1Trend;
     // Prevent short-term 5m/15m whipsaw bounces from overriding a clear opposing 1H/4H anchor
     if ((timeframe === '5m' || timeframe === '15m') && htfAnchorTrend && rawConsensus !== htfAnchorTrend) {
       return 'consolidation';
@@ -1246,6 +1242,7 @@ export function runCausalSRBacktest(input: CausalSRBacktestInput): CausalSRBackt
     const zones = cachedZones;
     if (zones.length === 0) continue;
 
+    const barRegimeFeat = regimeSeries.length > i ? regimeSeries[i] : null;
     const barTrend = getCausalMtfConsensus(i, c.time);
     const retestTol = safeAtr * config.retestToleranceAtr;
     const breakoutBuffer = safeAtr * config.breakoutCloseBufferAtr;
@@ -1313,12 +1310,18 @@ export function runCausalSRBacktest(input: CausalSRBacktestInput): CausalSRBackt
       const upperWick = c.high - Math.max(c.open, c.close);
       const rejWickRatio = (isBuy ? lowerWick : upperWick) / range;
       const wickConfirm = rejWickRatio >= 0.36 && conviction.closeLocation >= 0.65;
-      const trueBodyOrPin = isBuy
-        ? c.close > c.open || (rejWickRatio >= 0.48 && conviction.closeLocation >= 0.72)
-        : c.close < c.open || (rejWickRatio >= 0.48 && conviction.closeLocation >= 0.72);
+      const strictBodyOrPin = isBuy
+        ? (c.close > c.open && bodyRatio >= 0.34) ||
+          (rejWickRatio >= 0.42 && conviction.closeLocation >= 0.68)
+        : (c.close < c.open && bodyRatio >= 0.34) ||
+          (rejWickRatio >= 0.42 && conviction.closeLocation >= 0.68);
       const directionalClose = isBuy
-        ? c.close >= bo.zoneUpper - safeAtr * 0.08 && trueBodyOrPin
-        : c.close <= bo.zoneLower + safeAtr * 0.08 && trueBodyOrPin;
+        ? c.close > bo.zoneUpper + safeAtr * 0.04 && strictBodyOrPin
+        : c.close < bo.zoneLower - safeAtr * 0.04 && strictBodyOrPin;
+      const retestVolOk =
+        volRatio === null ||
+        volRatio >= 0.85 ||
+        (rejWickRatio >= 0.42 && conviction.closeLocation >= 0.68);
       const paOk =
         !config.requirePaConfirmationOnRetest ||
         Boolean(paMatch) ||
@@ -1328,6 +1331,7 @@ export function runCausalSRBacktest(input: CausalSRBacktestInput): CausalSRBackt
       if (
         directionalClose &&
         conviction.hasStrongConviction &&
+        retestVolOk &&
         paOk &&
         (config.includeWeakLevels || levelStrength === 'Strong') &&
         (!config.requireMtfAlignment || mtfMatch)
@@ -1346,6 +1350,18 @@ export function runCausalSRBacktest(input: CausalSRBacktestInput): CausalSRBackt
 
         activeBreakouts.delete(zId);
         if (targets.isOverextended || targets.blockedBeforeTp1) continue;
+        const costCheck = isCostRatioAcceptable(symbol, timeframe, targets.entryPrice, targets.stopLoss);
+        if (!costCheck.ok) continue;
+        if (barRegimeFeat && i >= 35) {
+          const regCheck = isRegimeCompatibleForSR({
+            regime: barRegimeFeat.regime,
+            setupKind: 'breakout_retest',
+            timeframe,
+            adx: barRegimeFeat.adx,
+            efficiencyRatio: barRegimeFeat.efficiencyRatio,
+          });
+          if (!regCheck.allowed) continue;
+        }
 
         const paText = paMatch?.label ?? (wickConfirm ? 'Wick Rejection Retest' : 'Directional Hold Close');
         const confScore = Math.min(
@@ -1390,6 +1406,8 @@ export function runCausalSRBacktest(input: CausalSRBacktestInput): CausalSRBackt
           paPattern: paText,
           volumeRatio: volRatio ?? bo.volumeRatio,
           hasTrendlineConfluence: false,
+          marketRegime: barRegimeFeat?.regime,
+          estimatedCostR: costCheck.costR,
           breakoutTime: boTimeSec * 1000,
           retestTime: c.time * 1000,
           detectedAt: boTimeSec * 1000,
@@ -1530,6 +1548,18 @@ export function runCausalSRBacktest(input: CausalSRBacktestInput): CausalSRBackt
         referencePrice: c.close,
       });
       if (targets.isOverextended || targets.blockedBeforeTp1) continue;
+      const bounceCostCheck = isCostRatioAcceptable(symbol, timeframe, targets.entryPrice, targets.stopLoss);
+      if (!bounceCostCheck.ok) continue;
+      if (barRegimeFeat && i >= 35) {
+        const regCheck = isRegimeCompatibleForSR({
+          regime: barRegimeFeat.regime,
+          setupKind: 'bounce_reversal',
+          timeframe,
+          adx: barRegimeFeat.adx,
+          efficiencyRatio: barRegimeFeat.efficiencyRatio,
+        });
+        if (!regCheck.allowed) continue;
+      }
 
       lastBounceIdxByZone.set(zone.id, i);
       const paText = isSweepReclaim
@@ -1577,6 +1607,8 @@ export function runCausalSRBacktest(input: CausalSRBacktestInput): CausalSRBackt
         paPattern: paText,
         volumeRatio: volRatio,
         hasTrendlineConfluence: false,
+        marketRegime: barRegimeFeat?.regime,
+        estimatedCostR: bounceCostCheck.costR,
         breakoutTime: null,
         retestTime: c.time * 1000,
         detectedAt: c.time * 1000,
@@ -1593,10 +1625,39 @@ export function runCausalSRBacktest(input: CausalSRBacktestInput): CausalSRBackt
     }
   }
 
-  // Proximity dedup per (direction, ~2 bars, entry price tolerance) keeping highest-quality setup
+  // Per-bar causal opposing-direction arbitration, then chronological ascending proximity dedup
+  const causalBarPriority = (s: SmartTradeSetupAlert): number => {
+    let score = s.confluenceScore;
+    if (
+      (s.direction === 'BUY' && s.mtfTrend === 'bullish') ||
+      (s.direction === 'SELL' && s.mtfTrend === 'bearish')
+    ) {
+      score += 65;
+    }
+    if (s.levelTier === 'S') score += 20;
+    else if (s.levelTier === 'A') score += 14;
+    if (s.setupKind === 'breakout_retest') score += 6;
+    return score + Math.min(15, s.riskRewardRatio * 4);
+  };
+  const bestByBar = new Map<number, { setup: SmartTradeSetupAlert; entryIdx: number }>();
+  for (const cand of emittedCandidates) {
+    const prevBarCand = bestByBar.get(cand.entryIdx);
+    if (!prevBarCand) {
+      bestByBar.set(cand.entryIdx, cand);
+      continue;
+    }
+    if (prevBarCand.setup.direction !== cand.setup.direction) {
+      if (causalBarPriority(cand.setup) > causalBarPriority(prevBarCand.setup)) {
+        bestByBar.set(cand.entryIdx, cand);
+      }
+    } else if (cand.setup.confluenceScore > prevBarCand.setup.confluenceScore) {
+      bestByBar.set(cand.entryIdx, cand);
+    }
+  }
+
   const deduped: Array<{ setup: SmartTradeSetupAlert; entryIdx: number }> = [];
-  const sorted = [...emittedCandidates].sort(
-    (a, b) => b.entryIdx - a.entryIdx || b.setup.confluenceScore - a.setup.confluenceScore
+  const sorted = Array.from(bestByBar.values()).sort(
+    (a, b) => a.entryIdx - b.entryIdx || b.setup.confluenceScore - a.setup.confluenceScore
   );
   for (const cand of sorted) {
     const risk = Math.abs(cand.setup.entryPrice - cand.setup.stopLoss);
@@ -1611,8 +1672,8 @@ export function runCausalSRBacktest(input: CausalSRBacktestInput): CausalSRBackt
   }
 
   // Strictly causal forward grading on subsequent closed candles `[entryIdx + 1 .. lastClosedIdx]`
-  const allGraded: SRSignalHistoryRecord[] = deduped
-    .slice(0, maxRecords)
+  const recentDeduped = deduped.slice(-maxRecords);
+  const allGraded: SRSignalHistoryRecord[] = recentDeduped
     .map((cand) => {
       const base = buildSRSignalRecordFromSetup(cand.setup, 'candle_replay');
       const forwardBars = closedCandles.slice(cand.entryIdx + 1);

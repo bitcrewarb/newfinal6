@@ -14,7 +14,9 @@ import type {
   SmartAlertStatus,
   SmartTradeSetupAlert,
   SRAccuracyStats,
+  SRMarketContext,
   SRSignalHistoryRecord,
+  SRZoneTier,
   Timeframe,
   Trendline,
   TrendlineSRConfluence,
@@ -25,6 +27,15 @@ import {
   computeSRAccuracyStats,
   gradeSRSignalAgainstCandles,
 } from '../sr-signals/history.ts';
+import {
+  arbitrateSRSetups,
+  classifySRMarketContext,
+} from '../sr-signals/market-context.ts';
+import {
+  computeCausalRegimeSeriesSafe,
+  isCostRatioAcceptable,
+  isRegimeCompatibleForSR,
+} from '../sr-signals/edge-filters.ts';
 
 export interface EvaluateBreakoutRetestInput {
   symbol: InstrumentSymbol;
@@ -47,6 +58,7 @@ export interface EvaluateBreakoutRetestOutput {
   setups: SmartTradeSetupAlert[];
   historicalSignals: SRSignalHistoryRecord[];
   historicalAccuracy: SRAccuracyStats;
+  marketContext?: SRMarketContext;
 }
 
 function roundPrice(value: number, referencePrice: number): number {
@@ -60,8 +72,13 @@ function getZoneLevelStrength(zone: AdvancedSRZone): 'Strong' | 'Weak' {
   return zone.tier === 'S' || zone.tier === 'A' ? 'Strong' : 'Weak';
 }
 
-function getTrendlineStrength(tl: Trendline): 'Strong' | 'Weak' {
-  return (tl.qualityScore ?? 0) >= 65 || tl.touches >= 3 ? 'Strong' : 'Weak';
+function getTrendlineStrength(
+  tl: Trendline,
+  tlConf?: TrendlineSRConfluence | null
+): 'Strong' | 'Weak' {
+  if (tl.touches < 3 || (tl.qualityScore ?? 0) < 75) return 'Weak';
+  if (tlConf && tlConf.srTier !== 'S' && tlConf.srTier !== 'A') return 'Weak';
+  return 'Strong';
 }
 
 function computeMtfConsensus(
@@ -74,7 +91,8 @@ function computeMtfConsensus(
   }
   let bull = 0;
   let bear = 0;
-  let htfAnchorTrend: 'bullish' | 'bearish' | 'consolidation' | null = null;
+  let h1Trend: 'bullish' | 'bearish' | 'consolidation' | null = null;
+  let h4Trend: 'bullish' | 'bearish' | 'consolidation' | null = null;
   for (const lane of mtfLanes) {
     if (!lane.available) continue;
     const weight =
@@ -91,8 +109,9 @@ function computeMtfConsensus(
                 : 0.75;
     if (lane.trend === 'bullish') bull += weight;
     else if (lane.trend === 'bearish') bear += weight;
-    if ((timeframe === '5m' || timeframe === '15m') && (lane.timeframe === '1H' || lane.timeframe === '4H')) {
-      if (lane.trend !== 'consolidation') htfAnchorTrend = lane.trend;
+    if (timeframe === '5m' || timeframe === '15m') {
+      if (lane.timeframe === '1H' && lane.trend !== 'consolidation') h1Trend = lane.trend;
+      if (lane.timeframe === '4H' && lane.trend !== 'consolidation') h4Trend = lane.trend;
     }
   }
   const rawConsensus: 'bullish' | 'bearish' | 'consolidation' =
@@ -105,6 +124,11 @@ function computeMtfConsensus(
           : bear > bull
             ? 'bearish'
             : fallbackStructure?.trend ?? 'consolidation';
+  // If 1H and 4H higher-timeframe anchors actively disagree on 5m/15m, treat MTF as consolidation
+  if ((timeframe === '5m' || timeframe === '15m') && h1Trend && h4Trend && h1Trend !== h4Trend) {
+    return 'consolidation';
+  }
+  const htfAnchorTrend = h4Trend ?? h1Trend;
   // Prevent short-term 5m/15m whipsaw bounces from overriding a clear opposing 1H/4H anchor
   if ((timeframe === '5m' || timeframe === '15m') && htfAnchorTrend && rawConsensus !== htfAnchorTrend) {
     return 'consolidation';
@@ -166,11 +190,11 @@ function computeCausalBarTrend(
   liveConsensus: 'bullish' | 'bearish' | 'consolidation',
   lastClosedIdx: number
 ): 'bullish' | 'bearish' | 'consolidation' {
-  // Recent/live bars use the live MTF consensus directly
-  if (idx >= lastClosedIdx - 6) return liveConsensus;
-  // Older replay bars compute causal local EMA20 vs EMA50 strictly up to bar `idx`
+  // Only the live current closed bar reads the live MTF consensus directly
+  if (idx === lastClosedIdx) return liveConsensus;
+  // All historical bars strictly use causal EMA20 vs EMA50 computed up to bar `idx` (zero lookahead seam)
   const start = Math.max(0, idx - 60);
-  if (idx - start < 24) return liveConsensus;
+  if (idx - start < 12) return 'consolidation';
   const k20 = 2 / 21;
   const k50 = 2 / 51;
   let ema20 = closedCandles[start].close;
@@ -617,6 +641,48 @@ export function evaluateBreakoutRetestSystem(
     return count >= 5 ? sum / count : 0;
   };
 
+  const regimeSeries = closedCandles.length >= 40 ? computeCausalRegimeSeriesSafe(closedCandles) : [];
+  const checkCostAndRegime = (
+    barIdx: number,
+    setupKind: 'breakout_retest' | 'bounce_reversal',
+    entryPrice: number,
+    stopLoss: number
+  ) => {
+    const costCheck = isCostRatioAcceptable(symbol, timeframe, entryPrice, stopLoss);
+    const regimeFeat = regimeSeries.length > barIdx ? regimeSeries[barIdx] : null;
+    if (!costCheck.ok) {
+      return {
+        allowed: false,
+        costR: costCheck.costR,
+        regime: regimeFeat?.regime,
+        reason: `Execution cost ${costCheck.costR.toFixed(2)}R exceeds ${costCheck.maxCostR.toFixed(2)}R limit`,
+      };
+    }
+    if (regimeFeat && closedCandles.length >= 40 && barIdx >= 35) {
+      const regCheck = isRegimeCompatibleForSR({
+        regime: regimeFeat.regime,
+        setupKind,
+        timeframe,
+        adx: regimeFeat.adx,
+        efficiencyRatio: regimeFeat.efficiencyRatio,
+      });
+      if (!regCheck.allowed) {
+        return {
+          allowed: false,
+          costR: costCheck.costR,
+          regime: regimeFeat.regime,
+          reason: regCheck.reason ?? `Regime ${regimeFeat.regime} blocked`,
+        };
+      }
+    }
+    return {
+      allowed: true,
+      costR: costCheck.costR,
+      regime: regimeFeat?.regime,
+      reason: undefined as string | undefined,
+    };
+  };
+
   const mtfConsensus = computeMtfConsensus(mtfLanes, marketStructure, timeframe);
   const hasMtfContext = Boolean(
     (mtfLanes && mtfLanes.some((l) => l.available)) || marketStructure
@@ -676,13 +742,17 @@ export function evaluateBreakoutRetestSystem(
   const retestTol = safeAtr * config.retestToleranceAtr;
   const breakoutBuffer = safeAtr * config.breakoutCloseBufferAtr;
 
-  // Helper to check if a zone is eligible under weak/strong & MTF alignment rules
+  // Helper to check if a zone is eligible under weak/strong, tier & MTF alignment rules
   const shouldIncludeForAlert = (
     strength: 'Strong' | 'Weak',
     mtfDir: SignalDirection,
-    barTrend: 'bullish' | 'bearish' | 'consolidation' = mtfConsensus
+    barTrend: 'bullish' | 'bearish' | 'consolidation' = mtfConsensus,
+    levelTier?: SRZoneTier | 'TL'
   ): boolean => {
-    if (!config.includeWeakLevels && strength === 'Weak') return false;
+    if (!config.includeWeakLevels) {
+      if (strength === 'Weak') return false;
+      if (levelTier === 'B' || levelTier === 'C') return false;
+    }
     if (config.requireMtfAlignment && hasMtfContext) {
       if (barTrend === 'consolidation') return false;
       if (mtfDir === 'BUY' && barTrend !== 'bullish') return false;
@@ -760,7 +830,7 @@ export function evaluateBreakoutRetestSystem(
               detail: `${zone.label} ${activeBreakout.direction} retest failed — closed back across zone`,
             });
 
-            if (lastClosedIdx - activeBreakout.idx <= config.retestMaxBars && shouldIncludeForAlert(levelStrength, activeBreakout.direction)) {
+            if (lastClosedIdx - activeBreakout.idx <= config.retestMaxBars && shouldIncludeForAlert(levelStrength, activeBreakout.direction, mtfConsensus, zone.tier)) {
               const targets = computeSetupTargets({
                 direction: activeBreakout.direction,
                 entryPrice: closedCandles[activeBreakout.idx].close,
@@ -831,12 +901,18 @@ export function evaluateBreakoutRetestSystem(
             const upperWick = c.high - Math.max(c.open, c.close);
             const rejWickRatio = (isBuy ? lowerWick : upperWick) / range;
             const wickConfirm = rejWickRatio >= 0.36 && conviction.closeLocation >= 0.65;
-            const trueBodyOrPin = isBuy
-              ? c.close > c.open || (rejWickRatio >= 0.48 && conviction.closeLocation >= 0.72)
-              : c.close < c.open || (rejWickRatio >= 0.48 && conviction.closeLocation >= 0.72);
+            const strictBodyOrPin = isBuy
+              ? (c.close > c.open && bodyRatio >= 0.34) ||
+                (rejWickRatio >= 0.42 && conviction.closeLocation >= 0.68)
+              : (c.close < c.open && bodyRatio >= 0.34) ||
+                (rejWickRatio >= 0.42 && conviction.closeLocation >= 0.68);
             const directionalClose = isBuy
-              ? c.close >= zone.upper - safeAtr * 0.08 && trueBodyOrPin
-              : c.close <= zone.lower + safeAtr * 0.08 && trueBodyOrPin;
+              ? c.close > zone.upper + safeAtr * 0.04 && strictBodyOrPin
+              : c.close < zone.lower - safeAtr * 0.04 && strictBodyOrPin;
+            const retestVolOk =
+              volRatio === null ||
+              volRatio >= 0.85 ||
+              (rejWickRatio >= 0.42 && conviction.closeLocation >= 0.68);
             const paOk =
               !config.requirePaConfirmationOnRetest ||
               Boolean(paMatch) ||
@@ -844,7 +920,7 @@ export function evaluateBreakoutRetestSystem(
             const barTrend = computeCausalBarTrend(closedCandles, i, mtfConsensus, lastClosedIdx);
             const chopBlocked = isLowEfficiencyChop(closedCandles, i, volRatio);
 
-            if (directionalClose && conviction.hasStrongConviction && paOk && !chopBlocked) {
+            if (directionalClose && conviction.hasStrongConviction && retestVolOk && paOk && !chopBlocked) {
               const structCtx = buildStructureContext(activeBreakout.direction, marketStructure);
               const mtfMatch =
                 (isBuy && barTrend === 'bullish') || (!isBuy && barTrend === 'bearish');
@@ -883,7 +959,7 @@ export function evaluateBreakoutRetestSystem(
                 detail: `${zone.label} ${activeBreakout.direction} retest confirmed (${paText})`,
               });
 
-              if (shouldIncludeForAlert(levelStrength, activeBreakout.direction, barTrend)) {
+              if (shouldIncludeForAlert(levelStrength, activeBreakout.direction, barTrend, zone.tier)) {
                 const targets = computeSetupTargets({
                   direction: activeBreakout.direction,
                   entryPrice: c.close,
@@ -895,8 +971,9 @@ export function evaluateBreakoutRetestSystem(
                   minRiskReward: config.minRiskReward,
                   referencePrice: currentPrice,
                 });
+                const gate = checkCostAndRegime(i, 'breakout_retest', targets.entryPrice, targets.stopLoss);
 
-                // Check overextension / <1.1R wall block first, then post-retest bars for SL / TP2 completion or age expiry
+                // Check overextension / <1.1R wall / cost / regime block first, then post-retest bars
                 let setupStatus: SmartAlertStatus = 'TRIGGERED';
                 let retestOutcome: SmartTradeSetupAlert['retestOutcome'] = 'confirmed';
                 let expiredAt: number | null = null;
@@ -912,6 +989,11 @@ export function evaluateBreakoutRetestSystem(
                   retestOutcome = 'failed';
                   expiredAt = c.time * 1000;
                   expiryReason = 'Blocked by opposing S&R wall under 1.1:1 R:R';
+                } else if (!gate.allowed) {
+                  setupStatus = 'EXPIRED';
+                  retestOutcome = 'failed';
+                  expiredAt = c.time * 1000;
+                  expiryReason = gate.reason;
                 } else {
                   for (let k = i + 1; k <= lastClosedIdx; k++) {
                     const postBar = closedCandles[k];
@@ -1008,6 +1090,8 @@ export function evaluateBreakoutRetestSystem(
                   paPattern: paText,
                   volumeRatio: volRatio ?? activeBreakout.volumeRatio,
                   hasTrendlineConfluence: Boolean(linkedTlConf),
+                  marketRegime: gate.regime,
+                  estimatedCostR: gate.costR,
                   breakoutTime: breakoutTimeSec * 1000,
                   retestTime: c.time * 1000,
                   detectedAt: breakoutTimeSec * 1000,
@@ -1017,7 +1101,7 @@ export function evaluateBreakoutRetestSystem(
                   expiryReason,
                 };
                 setups.push(retestSetup);
-                if (!targets.isOverextended && !targets.blockedBeforeTp1) {
+                if (!targets.isOverextended && !targets.blockedBeforeTp1 && gate.allowed) {
                   historicalReplayCandidates.push({ setup: retestSetup, entryIdx: i });
                 }
                 zoneHasActiveBreakoutSetup = true;
@@ -1213,7 +1297,7 @@ export function evaluateBreakoutRetestSystem(
     }
 
     // If a confirmed breakout is still awaiting retest right now -> Stage 2 BREAKOUT_CONFIRMED (ACTIVE, NOT retest entry!)
-    if (activeBreakout && shouldIncludeForAlert(levelStrength, activeBreakout.direction)) {
+    if (activeBreakout && shouldIncludeForAlert(levelStrength, activeBreakout.direction, mtfConsensus, zone.tier)) {
       const boBar = closedCandles[activeBreakout.idx];
       const structCtx = buildStructureContext(activeBreakout.direction, marketStructure);
       const isBuy = activeBreakout.direction === 'BUY';
@@ -1307,7 +1391,7 @@ export function evaluateBreakoutRetestSystem(
       const bounceStart = Math.max(scanStartIdx, lastClosedIdx - 2);
       for (let bIdx = lastClosedIdx; bIdx >= bounceStart; bIdx--) {
         const barTrend = computeCausalBarTrend(closedCandles, bIdx, mtfConsensus, lastClosedIdx);
-        if (!shouldIncludeForAlert(levelStrength, bounceDir, barTrend)) continue;
+        if (!shouldIncludeForAlert(levelStrength, bounceDir, barTrend, zone.tier)) continue;
         const bc = closedCandles[bIdx];
         const bRange = Math.max(1e-8, bc.high - bc.low);
         const paMatch = findMatchingPaPattern(closedCandles, bIdx, bounceDir, candlestickPatterns);
@@ -1371,6 +1455,8 @@ export function evaluateBreakoutRetestSystem(
             referencePrice: currentPrice,
           });
 
+          const gate = checkCostAndRegime(bIdx, 'bounce_reversal', targets.entryPrice, targets.stopLoss);
+
           markers.push({
             id: `${symbol}:${timeframe}:mk:bounce:${zone.id}:${bc.time}`,
             symbol,
@@ -1395,12 +1481,14 @@ export function evaluateBreakoutRetestSystem(
             detail: `${zone.label} ${bounceDir} bounce confirmed (${paText})`,
           });
 
-          const bounceFiltered = targets.isOverextended || targets.blockedBeforeTp1;
+          const bounceFiltered = targets.isOverextended || targets.blockedBeforeTp1 || !gate.allowed;
           const bounceExpiryReason = targets.isOverextended
             ? 'Overextended candle (>2.0 ATR from level) — skipped'
             : targets.blockedBeforeTp1
               ? 'Blocked by opposing S&R wall under 1.1:1 R:R'
-              : undefined;
+              : !gate.allowed
+                ? gate.reason
+                : undefined;
 
           const bounceSetup: SmartTradeSetupAlert = {
             id: `${symbol}:${timeframe}:setup:${zone.id}:${bounceDir}:BOUNCE:${bc.time}`,
@@ -1451,6 +1539,8 @@ export function evaluateBreakoutRetestSystem(
             paPattern: paText,
             volumeRatio: bVolRatio,
             hasTrendlineConfluence: Boolean(linkedTlConf),
+            marketRegime: gate.regime,
+            estimatedCostR: gate.costR,
             breakoutTime: null,
             retestTime: bc.time * 1000,
             detectedAt: bc.time * 1000,
@@ -1482,7 +1572,7 @@ export function evaluateBreakoutRetestSystem(
             : 'resistance';
         const bounceDirHist: SignalDirection = causalSide === 'support' ? 'BUY' : 'SELL';
         const barTrend = computeCausalBarTrend(closedCandles, bIdx, mtfConsensus, lastClosedIdx);
-        if (!shouldIncludeForAlert(levelStrength, bounceDirHist, barTrend)) continue;
+        if (!shouldIncludeForAlert(levelStrength, bounceDirHist, barTrend, zone.tier)) continue;
 
         const paMatch = findMatchingPaPattern(closedCandles, bIdx, bounceDirHist, candlestickPatterns);
         const conviction = getCandleConviction(bc, bounceDirHist);
@@ -1551,6 +1641,10 @@ export function evaluateBreakoutRetestSystem(
         if (targets.isOverextended || targets.blockedBeforeTp1) {
           continue;
         }
+        const histBounceGate = checkCostAndRegime(bIdx, 'bounce_reversal', targets.entryPrice, targets.stopLoss);
+        if (!histBounceGate.allowed) {
+          continue;
+        }
         historicalReplayCandidates.push({
           entryIdx: bIdx,
           setup: {
@@ -1594,6 +1688,8 @@ export function evaluateBreakoutRetestSystem(
             paPattern: paText,
             volumeRatio: bVolRatio,
             hasTrendlineConfluence: Boolean(linkedTlConf),
+            marketRegime: histBounceGate.regime,
+            estimatedCostR: histBounceGate.costR,
             breakoutTime: null,
             retestTime: bc.time * 1000,
             detectedAt: bc.time * 1000,
@@ -1618,7 +1714,7 @@ export function evaluateBreakoutRetestSystem(
 
       if (distAtr <= config.approachDistanceAtr && (distAtr > 0.04 || insideZone)) {
         const approachDir: SignalDirection = zone.kind === 'support' ? 'BUY' : 'SELL';
-        if (shouldIncludeForAlert(levelStrength, approachDir)) {
+        if (shouldIncludeForAlert(levelStrength, approachDir, mtfConsensus, zone.tier)) {
           const structCtx = buildStructureContext(approachDir, marketStructure);
           const targets = computeSetupTargets({
             direction: approachDir,
@@ -1735,8 +1831,9 @@ export function evaluateBreakoutRetestSystem(
   // 3. Trendline Breakout, Retest & Approach Evaluation
   for (const tl of trendlines) {
     if (tl.status === 'invalidated') continue;
-    const tlStrength = getTrendlineStrength(tl);
     const tlConf = trendlineConfluences.find((c) => c.trendlineId === tl.id) ?? null;
+    const tlStrength = getTrendlineStrength(tl, tlConf);
+    const tlTier: SRZoneTier | 'TL' = tlConf?.srTier ?? 'TL';
     const tlLabel =
       tl.kind === 'bullish_support' ? 'Ascending Support TL' : 'Descending Resistance TL';
 
@@ -1808,13 +1905,36 @@ export function evaluateBreakoutRetestSystem(
           if (touchedTl) {
             const paMatch = findMatchingPaPattern(closedCandles, i, tlActiveBreak.direction, candlestickPatterns);
             const conviction = getCandleConviction(c, tlActiveBreak.direction);
+            const lowerWick = Math.min(c.open, c.close) - c.low;
+            const upperWick = c.high - Math.max(c.open, c.close);
+            const rejWickRatio = (isBuy ? lowerWick : upperWick) / range;
+            const wickConfirm = rejWickRatio >= 0.36 && conviction.closeLocation >= 0.65;
+            const strictBodyOrPin = isBuy
+              ? (c.close > c.open && bodyRatio >= 0.34) ||
+                (rejWickRatio >= 0.42 && conviction.closeLocation >= 0.68)
+              : (c.close < c.open && bodyRatio >= 0.34) ||
+                (rejWickRatio >= 0.42 && conviction.closeLocation >= 0.68);
+            const retestVolOk =
+              volRatio === null ||
+              volRatio >= 0.85 ||
+              (rejWickRatio >= 0.42 && conviction.closeLocation >= 0.68);
+            const paOk =
+              !config.requirePaConfirmationOnRetest ||
+              Boolean(paMatch) ||
+              wickConfirm;
             const barTrend = computeCausalBarTrend(closedCandles, i, mtfConsensus, lastClosedIdx);
             const directionalHold = isBuy
-              ? c.close > linePrice && c.close >= c.open
-              : c.close < linePrice && c.close <= c.open;
+              ? c.close > linePrice + safeAtr * 0.02 && strictBodyOrPin
+              : c.close < linePrice - safeAtr * 0.02 && strictBodyOrPin;
 
-            if (directionalHold && conviction.hasStrongConviction && !isLowEfficiencyChop(closedCandles, i, volRatio)) {
-              const paText = paMatch?.label ?? 'Trendline Flip Retest Hold';
+            if (
+              directionalHold &&
+              conviction.hasStrongConviction &&
+              retestVolOk &&
+              paOk &&
+              !isLowEfficiencyChop(closedCandles, i, volRatio)
+            ) {
+              const paText = paMatch?.label ?? (wickConfirm ? 'Wick Rejection Retest' : 'Trendline Flip Retest Hold');
               const structCtx = buildStructureContext(tlActiveBreak.direction, marketStructure);
               const mtfMatch =
                 (isBuy && barTrend === 'bullish') || (!isBuy && barTrend === 'bearish');
@@ -1855,7 +1975,7 @@ export function evaluateBreakoutRetestSystem(
                 detail: `${tlLabel} retest confirmed (${paText})`,
               });
 
-              if (shouldIncludeForAlert(tlStrength, tlActiveBreak.direction, barTrend)) {
+              if (shouldIncludeForAlert(tlStrength, tlActiveBreak.direction, barTrend, tlTier)) {
                 const bandLow = linePrice - safeAtr * 0.2;
                 const bandHigh = linePrice + safeAtr * 0.2;
                 const targets = computeSetupTargets({
@@ -1870,6 +1990,7 @@ export function evaluateBreakoutRetestSystem(
                   referencePrice: currentPrice,
                 });
 
+                const tlGate = checkCostAndRegime(i, 'breakout_retest', targets.entryPrice, targets.stopLoss);
                 let setupStatus: SmartAlertStatus = 'TRIGGERED';
                 let retestOutcome: SmartTradeSetupAlert['retestOutcome'] = 'confirmed';
                 let expiredAt: number | null = null;
@@ -1885,6 +2006,11 @@ export function evaluateBreakoutRetestSystem(
                   retestOutcome = 'failed';
                   expiredAt = c.time * 1000;
                   expiryReason = 'Blocked by opposing S&R wall under 1.1:1 R:R';
+                } else if (!tlGate.allowed) {
+                  setupStatus = 'EXPIRED';
+                  retestOutcome = 'failed';
+                  expiredAt = c.time * 1000;
+                  expiryReason = tlGate.reason;
                 } else {
                   for (let k = i + 1; k <= lastClosedIdx; k++) {
                     const post = closedCandles[k];
@@ -1960,6 +2086,8 @@ export function evaluateBreakoutRetestSystem(
                   paPattern: paText,
                   volumeRatio: volRatio ?? tlActiveBreak.volumeRatio,
                   hasTrendlineConfluence: Boolean(tlConf),
+                  marketRegime: tlGate.regime,
+                  estimatedCostR: tlGate.costR,
                   breakoutTime: boTimeSec * 1000,
                   retestTime: c.time * 1000,
                   detectedAt: boTimeSec * 1000,
@@ -1969,7 +2097,7 @@ export function evaluateBreakoutRetestSystem(
                   expiryReason,
                 };
                 setups.push(tlRetestSetup);
-                if (!targets.isOverextended && !targets.blockedBeforeTp1) {
+                if (!targets.isOverextended && !targets.blockedBeforeTp1 && tlGate.allowed) {
                   historicalReplayCandidates.push({ setup: tlRetestSetup, entryIdx: i });
                 }
                 tlHasBreakoutSetup = true;
@@ -2067,7 +2195,7 @@ export function evaluateBreakoutRetestSystem(
       }
     }
 
-    if (tlActiveBreak && shouldIncludeForAlert(tlStrength, tlActiveBreak.direction)) {
+    if (tlActiveBreak && shouldIncludeForAlert(tlStrength, tlActiveBreak.direction, mtfConsensus, tlTier)) {
       const boBar = closedCandles[tlActiveBreak.idx];
       const structCtx = buildStructureContext(tlActiveBreak.direction, marketStructure);
       const isBuy = tlActiveBreak.direction === 'BUY';
@@ -2151,7 +2279,7 @@ export function evaluateBreakoutRetestSystem(
       const distAtr = dist / safeAtr;
       if (distAtr <= config.approachDistanceAtr) {
         const bounceDir: SignalDirection = tl.kind === 'bullish_support' ? 'BUY' : 'SELL';
-        if (shouldIncludeForAlert(tlStrength, bounceDir)) {
+        if (shouldIncludeForAlert(tlStrength, bounceDir, mtfConsensus, tlTier)) {
           const structCtx = buildStructureContext(bounceDir, marketStructure);
           const targets = computeSetupTargets({
             direction: bounceDir,
@@ -2259,12 +2387,36 @@ export function evaluateBreakoutRetestSystem(
     }
   }
 
-  // Consolidate Breakout / Retest setups cleanly so nearby Zone + Trendline never produce duplicate BUY/SELL signals
+  // 4. Market Context Classification & Deterministic BUY/SELL Arbitration
+  const lastRegimeFeat = regimeSeries.length > lastClosedIdx ? regimeSeries[lastClosedIdx] : null;
+  const marketContext = classifySRMarketContext({
+    timeframe,
+    closedCandles,
+    atr: safeAtr,
+    currentPrice,
+    zones,
+    trendlines,
+    marketStructure,
+    mtfConsensus,
+    regimeFeat: lastRegimeFeat,
+    timeToIndex,
+  });
+
   const stagePriority = (s: SmartAlertStage) =>
     s === 'RETEST_CONFIRMED' ? 3 : s === 'BREAKOUT_CONFIRMED' ? 2 : 1;
 
   const dedupedByKey = Array.from(new Map(setups.map((s) => [s.dedupeKey, s])).values());
-  const activeOrTriggeredRaw = dedupedByKey
+  const arbitrated = arbitrateSRSetups({
+    setups: dedupedByKey,
+    approachCandidates,
+    marketContext,
+    mtfConsensus,
+    requireMtfAlignment: config.requireMtfAlignment && hasMtfContext,
+    atr: safeAtr,
+    nowMs,
+  });
+
+  const activeOrTriggeredRaw = arbitrated.setups
     .filter((s) => s.status !== 'EXPIRED')
     .sort(
       (a, b) =>
@@ -2304,12 +2456,12 @@ export function evaluateBreakoutRetestSystem(
   // Keep at most 1 nearest BUY (Support) and 1 nearest SELL (Resistance) APPROACH watch,
   // and skip APPROACH if a confirmed breakout/retest setup already covers that direction nearby.
   const selectedApproaches = new Map<SignalDirection, (typeof approachCandidates)[number]>();
-  approachCandidates.sort(
+  const sortedApproaches = [...arbitrated.approachCandidates].sort(
     (a, b) =>
       a.distAtr - b.distAtr ||
       b.setup.confluenceScore - a.setup.confluenceScore
   );
-  for (const cand of approachCandidates) {
+  for (const cand of sortedApproaches) {
     const dir = cand.setup.direction;
     const coveredByConfirmed = consolidatedActive.some((s) => s.direction === dir);
     if (coveredByConfirmed) continue;
@@ -2332,7 +2484,7 @@ export function evaluateBreakoutRetestSystem(
     markers.push(cand.marker);
   }
 
-  const expiredRaw = dedupedByKey
+  const expiredRaw = arbitrated.setups
     .filter((s) => s.status === 'EXPIRED')
     .sort((a, b) => b.updatedAt - a.updatedAt);
   const consolidatedExpired: SmartTradeSetupAlert[] = [];
@@ -2397,11 +2549,45 @@ export function evaluateBreakoutRetestSystem(
       b.updatedAt - a.updatedAt
   );
 
-  // Build strictly causal historical Stage 3 signal ledger over closed candles on this chart
+  // Per-bar opposing direction arbitration for historical replay, then chronological proximity dedup
+  const causalSetupPriority = (s: SmartTradeSetupAlert): number => {
+    let score = s.confluenceScore;
+    if (
+      (s.direction === 'BUY' && s.mtfTrend === 'bullish') ||
+      (s.direction === 'SELL' && s.mtfTrend === 'bearish')
+    ) {
+      score += 65;
+    }
+    if (s.sourceType === 'confluence') score += 26;
+    else if (s.sourceType === 'sr_zone') score += 20;
+    else score += 4;
+    if (s.levelTier === 'S') score += 20;
+    else if (s.levelTier === 'A') score += 14;
+    else if (s.levelTier === 'TL') score += 4;
+    if (s.setupKind === 'breakout_retest') score += 6;
+    return score + Math.min(15, s.riskRewardRatio * 4);
+  };
+
+  const bestByReplayBar = new Map<number, { setup: SmartTradeSetupAlert; entryIdx: number }>();
+  for (const cand of historicalReplayCandidates) {
+    const existingBarCand = bestByReplayBar.get(cand.entryIdx);
+    if (!existingBarCand) {
+      bestByReplayBar.set(cand.entryIdx, cand);
+      continue;
+    }
+    if (existingBarCand.setup.direction !== cand.setup.direction) {
+      if (causalSetupPriority(cand.setup) > causalSetupPriority(existingBarCand.setup)) {
+        bestByReplayBar.set(cand.entryIdx, cand);
+      }
+    } else if (cand.setup.confluenceScore > existingBarCand.setup.confluenceScore) {
+      bestByReplayBar.set(cand.entryIdx, cand);
+    }
+  }
+
   const dedupedHistoricalCands: Array<{ setup: SmartTradeSetupAlert; entryIdx: number }> = [];
-  const sortedHistCands = [...historicalReplayCandidates].sort(
+  const sortedHistCands = Array.from(bestByReplayBar.values()).sort(
     (a, b) =>
-      b.entryIdx - a.entryIdx ||
+      a.entryIdx - b.entryIdx ||
       b.setup.confluenceScore - a.setup.confluenceScore
   );
   for (const cand of sortedHistCands) {
@@ -2415,7 +2601,7 @@ export function evaluateBreakoutRetestSystem(
   }
 
   const historicalSignals: SRSignalHistoryRecord[] = dedupedHistoricalCands
-    .slice(0, 30)
+    .slice(-30)
     .map((cand) => {
       const baseRecord = buildSRSignalRecordFromSetup(cand.setup, 'candle_replay');
       const forwardBars = closedCandles.slice(cand.entryIdx + 1);
@@ -2431,5 +2617,6 @@ export function evaluateBreakoutRetestSystem(
     setups: uniqueSetups.slice(0, 14),
     historicalSignals,
     historicalAccuracy,
+    marketContext,
   };
 }

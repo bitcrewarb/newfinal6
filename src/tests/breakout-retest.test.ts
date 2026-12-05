@@ -6,6 +6,10 @@ import { evaluateBreakoutRetestSystem } from '../analysis/breakout-retest/index.
 import { runDeterministicAnalysis } from '../analysis/engine.ts';
 import { runCausalSRBacktest } from '../analysis/sr-signals/causal-backtest.ts';
 import {
+  isCostRatioAcceptable,
+  isRegimeCompatibleForSR,
+} from '../analysis/sr-signals/edge-filters.ts';
+import {
   buildSRSignalRecordFromSetup,
   computeSRAccuracyStats,
   gradeSRSignalAgainstBar,
@@ -20,7 +24,10 @@ import {
 import { detectTrendlines } from '../analysis/trendlines/index.ts';
 import { DEFAULT_SR_LAYERS, SR_DISPLAY_PRESETS } from '../frontend/sr/AdvancedSRChart.tsx';
 import { getHistoryLimitForTimeframe } from '../market-data/subscriptions/index.ts';
-import { SmartAlertManager } from '../monitoring/alerts/smart-alerts.ts';
+import {
+  isSetupMissedByPriceMove,
+  SmartAlertManager,
+} from '../monitoring/alerts/smart-alerts.ts';
 import { SRSignalHistoryManager } from '../monitoring/alerts/sr-signal-history.ts';
 import {
   DEFAULT_CHART_VISIBILITY,
@@ -2209,6 +2216,306 @@ describe('Breakout, Retest, Trendline & Zero-Default Display System', () => {
       store.upsertSmartAlert(ancientTrigger);
       const reloaded = new SmartAlertManager(store);
       expect(reloaded.getAlerts({ status: 'TRIGGERED' })).toHaveLength(0);
+      store.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves XAUUSD 5m open signal across 48h weekend gap without false wall-clock EXPIRED timeout', () => {
+    const fridayCloseSec = 1796418000; // Friday bar
+    const sundayOpenSec = fridayCloseSec + 49 * 3600; // 49h weekend gap (> 48 * 5m bars by wall-clock)
+    const setup: SmartTradeSetupAlert = {
+      id: 'smart:xau_weekend',
+      dedupeKey: 'XAUUSD:5m:zone:s1:BUY:RETEST_CONFIRMED:10',
+      symbol: 'XAUUSD',
+      timeframe: '5m',
+      direction: 'BUY',
+      stage: 'RETEST_CONFIRMED',
+      setupKind: 'bounce_reversal',
+      status: 'TRIGGERED',
+      retestOutcome: 'confirmed',
+      sourceType: 'sr_zone',
+      sourceId: 'zone:s1',
+      sourceLabel: 'PDL Support',
+      levelStrength: 'Strong',
+      levelTier: 'S',
+      entryZone: { lower: 2648, upper: 2652 },
+      entryPrice: 2650,
+      stopLoss: 2640,
+      tp1: 2670,
+      tp2: 2690,
+      riskRewardRatio: 2.0,
+      tp2RiskReward: 4.0,
+      confluenceScore: 86,
+      confirmationStatusLabel: 'BUY Setup Ready',
+      confirmationDetails: ['Bullish Pin Rejection'],
+      obstructionWarning: null,
+      marketStructureContext: 'BULLISH',
+      mtfTrend: 'bullish',
+      paPattern: 'Bullish Pin Rejection',
+      volumeRatio: 1.3,
+      hasTrendlineConfluence: false,
+      breakoutTime: null,
+      retestTime: fridayCloseSec * 1000,
+      detectedAt: fridayCloseSec * 1000,
+      updatedAt: fridayCloseSec * 1000,
+      triggeredAt: fridayCloseSec * 1000,
+      expiredAt: null,
+    };
+
+    const rec = buildSRSignalRecordFromSetup(setup, 'live_candle');
+    const step = gradeSRSignalAgainstBar(
+      rec,
+      {
+        time: sundayOpenSec,
+        open: 2651,
+        high: 2654,
+        low: 2649,
+        close: 2653,
+        volume: 800,
+        isClosed: true,
+      },
+      'live_candle'
+    );
+
+    expect(step.record.outcome).toBe('OPEN');
+    expect(step.record.barsTracked).toBe(1);
+  });
+
+  it('tracks net-of-cost MTM returns on EXPIRED timeouts while preserving gross backward compatibility', () => {
+    const startSec = 1796000000;
+    const setup: SmartTradeSetupAlert = {
+      id: 'smart:expired_mtm',
+      dedupeKey: 'BTCUSDT:15m:zone:s1:BUY:RETEST_CONFIRMED:11',
+      symbol: 'BTCUSDT',
+      timeframe: '15m',
+      direction: 'BUY',
+      stage: 'RETEST_CONFIRMED',
+      setupKind: 'bounce_reversal',
+      status: 'TRIGGERED',
+      retestOutcome: 'confirmed',
+      sourceType: 'sr_zone',
+      sourceId: 'zone:s1',
+      sourceLabel: 'Support',
+      levelStrength: 'Strong',
+      levelTier: 'A',
+      entryZone: { lower: 89900, upper: 90100 },
+      entryPrice: 90000,
+      stopLoss: 89000, // risk = 1000
+      tp1: 92000,
+      tp2: 94000,
+      riskRewardRatio: 2.0,
+      tp2RiskReward: 4.0,
+      confluenceScore: 84,
+      confirmationStatusLabel: 'BUY Setup Ready',
+      confirmationDetails: ['Bullish Pin Rejection'],
+      obstructionWarning: null,
+      marketStructureContext: 'BULLISH',
+      mtfTrend: 'bullish',
+      paPattern: 'Bullish Pin Rejection',
+      volumeRatio: 1.2,
+      hasTrendlineConfluence: false,
+      breakoutTime: null,
+      retestTime: startSec * 1000,
+      detectedAt: startSec * 1000,
+      updatedAt: startSec * 1000,
+      triggeredAt: startSec * 1000,
+      expiredAt: null,
+    };
+
+    const rec = buildSRSignalRecordFromSetup(setup, 'candle_replay');
+    const forwardBars: Candle[] = Array.from({ length: 49 }, (_, idx) => ({
+      time: startSec + (idx + 1) * 900,
+      open: 90100,
+      high: 90650,
+      low: 89700,
+      close: idx === 47 ? 90600 : 90150, // bar 48 (idx 47) closes +0.60R before cost
+      volume: 100,
+      isClosed: true,
+    }));
+
+    const graded = gradeSRSignalAgainstCandles(rec, forwardBars, 'candle_replay');
+    expect(graded.record.outcome).toBe('EXPIRED');
+    expect(graded.record.realizedR).toBe(0);
+    expect(graded.record.estimatedCostR).toBeGreaterThan(0);
+    expect(graded.record.netRealizedR).toBeGreaterThan(0.4);
+    expect(graded.record.netRealizedR).toBeLessThan(0.6);
+
+    const stats = computeSRAccuracyStats([graded.record]);
+    expect(stats.expiredCount).toBe(1);
+    expect(stats.netTotalR).toBeCloseTo(graded.record.netRealizedR!, 2);
+  });
+
+  it('does not falsely mark a valid pullback toward entry above SL as Missed (Price Moved)', () => {
+    const t0 = 1796200000000;
+    const setup: SmartTradeSetupAlert = {
+      id: 'smart:pullback_safe',
+      dedupeKey: 'ETHUSDT:15m:zone:s1:BUY:RETEST_CONFIRMED:22',
+      symbol: 'ETHUSDT',
+      timeframe: '15m',
+      direction: 'BUY',
+      stage: 'RETEST_CONFIRMED',
+      setupKind: 'bounce_reversal',
+      status: 'TRIGGERED',
+      retestOutcome: 'confirmed',
+      sourceType: 'sr_zone',
+      sourceId: 'zone:s1',
+      sourceLabel: '1H Support',
+      levelStrength: 'Strong',
+      levelTier: 'S',
+      entryZone: { lower: 3000, upper: 3010 },
+      entryPrice: 3008,
+      stopLoss: 2980,
+      tp1: 3064,
+      tp2: 3100,
+      riskRewardRatio: 2.0,
+      tp2RiskReward: 3.29,
+      confluenceScore: 86,
+      confirmationStatusLabel: 'BUY Setup Ready',
+      confirmationDetails: ['Bullish Pin'],
+      obstructionWarning: null,
+      marketStructureContext: 'BULLISH',
+      mtfTrend: 'bullish',
+      paPattern: 'Bullish Pin',
+      volumeRatio: 1.4,
+      hasTrendlineConfluence: false,
+      breakoutTime: null,
+      retestTime: t0,
+      detectedAt: t0,
+      updatedAt: t0,
+      triggeredAt: t0,
+      expiredAt: null,
+    };
+
+    // After 4 bars (1 hour > 3*15m), price dips below entryZone.lower (2989) but still strictly above SL (2980) -> still valid!
+    expect(isSetupMissedByPriceMove(setup, 2989, t0 + 4 * 900_000)).toBe(false);
+    // Moving favorably far above entryZone.upper toward TP1 DOES trigger Missed (Price Moved)
+    expect(isSetupMissedByPriceMove(setup, 3040, t0 + 4 * 900_000)).toBe(true);
+  });
+
+  it('enforces execution cost ratio gate and market regime compatibility filters', () => {
+    // Tight 20pt stop on $90,000 BTC (~11 bps round-trip = ~100pt cost -> > 5R fee bleed)
+    const tight = isCostRatioAcceptable('BTCUSDT', '5m', 90000, 89980);
+    expect(tight.ok).toBe(false);
+    expect(tight.costR).toBeGreaterThan(0.12);
+
+    // Healthy 1500pt structural stop on $90,000 BTC (~14 bps round-trip -> ~0.084R <= 0.12R)
+    const healthy = isCostRatioAcceptable('BTCUSDT', '1H', 90000, 88500);
+    expect(healthy.ok).toBe(true);
+    expect(healthy.costR).toBeLessThanOrEqual(0.12);
+
+    expect(
+      isRegimeCompatibleForSR({ regime: 'Ranging', setupKind: 'bounce_reversal', timeframe: '1H' }).allowed
+    ).toBe(false);
+    expect(
+      isRegimeCompatibleForSR({
+        regime: 'Trending',
+        setupKind: 'breakout_retest',
+        timeframe: '15m',
+        adx: 19,
+        efficiencyRatio: 0.21,
+      }).allowed
+    ).toBe(false);
+    expect(
+      isRegimeCompatibleForSR({
+        regime: 'Trending',
+        setupKind: 'breakout_retest',
+        timeframe: '1H',
+        adx: 29,
+        efficiencyRatio: 0.36,
+      }).allowed
+    ).toBe(true);
+  });
+
+  it('locks correlated BTCUSDT/ETHUSDT same-direction alerts within 30m in SmartAlertManager and SRSignalHistoryManager', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'corr-lock-'));
+    try {
+      const store = new PlatformSqliteStore(path.join(tmpDir, 'db.sqlite'));
+      const smart = new SmartAlertManager(store);
+      const history = new SRSignalHistoryManager(store);
+      const t0 = Date.now() - 120_000;
+
+      const btcSetup: SmartTradeSetupAlert = {
+        id: 'btc:corr:1',
+        dedupeKey: 'BTCUSDT:15m:z1:BUY:RETEST_CONFIRMED:100',
+        symbol: 'BTCUSDT',
+        timeframe: '15m',
+        direction: 'BUY',
+        stage: 'RETEST_CONFIRMED',
+        setupKind: 'bounce_reversal',
+        status: 'TRIGGERED',
+        retestOutcome: 'confirmed',
+        sourceType: 'sr_zone',
+        sourceId: 'z1',
+        sourceLabel: 'Support S',
+        levelStrength: 'Strong',
+        levelTier: 'S',
+        entryZone: { lower: 89900, upper: 90100 },
+        entryPrice: 90000,
+        stopLoss: 89400,
+        tp1: 91200,
+        tp2: 92400,
+        riskRewardRatio: 2.0,
+        tp2RiskReward: 4.0,
+        confluenceScore: 92,
+        confirmationStatusLabel: 'BUY Setup Ready',
+        confirmationDetails: ['Bullish Pin'],
+        obstructionWarning: null,
+        marketStructureContext: 'BULLISH',
+        mtfTrend: 'bullish',
+        paPattern: 'Bullish Pin',
+        volumeRatio: 1.4,
+        hasTrendlineConfluence: false,
+        breakoutTime: null,
+        retestTime: t0,
+        detectedAt: t0,
+        updatedAt: t0,
+        triggeredAt: t0,
+        expiredAt: null,
+      };
+
+      const ethWeakerSetup: SmartTradeSetupAlert = {
+        ...btcSetup,
+        id: 'eth:corr:1',
+        dedupeKey: 'ETHUSDT:15m:z2:BUY:RETEST_CONFIRMED:101',
+        symbol: 'ETHUSDT',
+        entryZone: { lower: 2995, upper: 3005 },
+        entryPrice: 3000,
+        stopLoss: 2970,
+        tp1: 3060,
+        tp2: 3120,
+        confluenceScore: 81, // weaker than BTC's 92
+        retestTime: t0 + 10 * 60_000,
+        detectedAt: t0 + 10 * 60_000,
+        updatedAt: t0 + 10 * 60_000,
+        triggeredAt: t0 + 10 * 60_000,
+      };
+
+      smart.syncEvaluatedSetups({
+        symbol: 'BTCUSDT',
+        timeframe: '15m',
+        setups: [btcSetup],
+        currentPrice: 90020,
+        nowMs: t0 + 10_000,
+      });
+      smart.syncEvaluatedSetups({
+        symbol: 'ETHUSDT',
+        timeframe: '15m',
+        setups: [ethWeakerSetup],
+        currentPrice: 3001,
+        nowMs: t0 + 10 * 60_000,
+      });
+
+      const triggered = smart.getAlerts({ status: 'TRIGGERED' });
+      expect(triggered).toHaveLength(1);
+      expect(triggered[0].symbol).toBe('BTCUSDT');
+
+      history.recordConfirmedSetups({ setups: [btcSetup] });
+      history.recordConfirmedSetups({ setups: [ethWeakerSetup] });
+      expect(history.getHistory()).toHaveLength(1);
+      expect(history.getHistory()[0].symbol).toBe('BTCUSDT');
+
       store.close();
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });

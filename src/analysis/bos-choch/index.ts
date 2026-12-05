@@ -74,27 +74,6 @@ export function detectBosChoch(
             invalidationTime: null,
             confirmationStatus: c.isClosed ? 'confirmed' : 'provisional',
           });
-          if (isReversal && scope === 'external') {
-            // Also record explicit CHoCH tag if external reversal
-            breaks.push({
-              id: `${symbol}:${timeframe}:break:${scope}:CHoCH:bullish:${c.time}`,
-              symbol,
-              timeframe,
-              type: 'CHoCH',
-              direction: 'bullish',
-              scope,
-              levelPrice: activeHigh.price,
-              originTime: activeHigh.candleTime,
-              breakTime: c.time,
-              breakMethod: method,
-              swingPointId: activeHigh.id,
-              formationTime: activeHigh.candleTime,
-              confirmationTime: c.isClosed ? c.time : null,
-              detectionTime: c.time,
-              invalidationTime: null,
-              confirmationStatus: c.isClosed ? 'confirmed' : 'provisional',
-            });
-          }
           currentBias = 'bullish';
           activeHigh = null;
         }
@@ -127,26 +106,6 @@ export function detectBosChoch(
             invalidationTime: null,
             confirmationStatus: c.isClosed ? 'confirmed' : 'provisional',
           });
-          if (isReversal && scope === 'external') {
-            breaks.push({
-              id: `${symbol}:${timeframe}:break:${scope}:CHoCH:bearish:${c.time}`,
-              symbol,
-              timeframe,
-              type: 'CHoCH',
-              direction: 'bearish',
-              scope,
-              levelPrice: activeLow.price,
-              originTime: activeLow.candleTime,
-              breakTime: c.time,
-              breakMethod: method,
-              swingPointId: activeLow.id,
-              formationTime: activeLow.candleTime,
-              confirmationTime: c.isClosed ? c.time : null,
-              detectionTime: c.time,
-              invalidationTime: null,
-              confirmationStatus: c.isClosed ? 'confirmed' : 'provisional',
-            });
-          }
           currentBias = 'bearish';
           activeLow = null;
         }

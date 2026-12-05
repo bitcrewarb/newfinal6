@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { areCorrelatedInstruments } from '../../analysis/sr-signals/edge-filters.ts';
 import { isStrictAPlusSRRecord } from '../../analysis/sr-signals/history.ts';
 import { getInstrumentMeta, INSTRUMENTS, TIMEFRAME_SECONDS } from '../../shared/constants/index.ts';
 import type {
@@ -13,7 +14,8 @@ import type {
 import { isValidInstrument, isValidTimeframe } from '../../shared/validators/index.ts';
 import type { PlatformSqliteStore } from '../../storage/platform-db.ts';
 
-const CROSS_TF_SHEET_LOCK_MS = 35 * 60 * 1000;
+const CROSS_TF_SHEET_LOCK_MS = 60 * 60 * 1000;
+const CORRELATED_PAIR_SHEET_LOCK_MS = 30 * 60 * 1000;
 
 export const DEFAULT_SR_SHEET_TIMEFRAMES: Timeframe[] = ['5m', '15m', '1H'];
 export const DEFAULT_SR_SHEET_SYMBOLS: InstrumentSymbol[] = INSTRUMENTS.map((i) => i.symbol);
@@ -558,11 +560,19 @@ export class SRGoogleSheetSyncService {
     const risk = Math.abs(rec.entryPrice - rec.stopLoss);
     for (const other of allHistoryRecords) {
       if (other.dedupeKey === rec.dedupeKey) continue;
-      if (other.symbol !== rec.symbol || other.direction !== rec.direction) continue;
-      if (other.timeframe === rec.timeframe) continue;
-      if (Math.abs(other.entryTime - rec.entryTime) > CROSS_TF_SHEET_LOCK_MS) continue;
+      if (other.direction !== rec.direction) continue;
       const otherState = this.syncStates.get(other.dedupeKey);
       if (!otherState?.lastSyncedHash) continue;
+
+      if (areCorrelatedInstruments(other.symbol, rec.symbol)) {
+        if (Math.abs(other.entryTime - rec.entryTime) <= CORRELATED_PAIR_SHEET_LOCK_MS) {
+          return true;
+        }
+        continue;
+      }
+
+      if (other.symbol !== rec.symbol || other.timeframe === rec.timeframe) continue;
+      if (Math.abs(other.entryTime - rec.entryTime) > CROSS_TF_SHEET_LOCK_MS) continue;
       const otherRisk = Math.abs(other.entryPrice - other.stopLoss);
       const tol = Math.max(
         rec.entryPrice * 0.0045,
@@ -828,8 +838,11 @@ export class SRGoogleSheetSyncService {
         if (!st?.lastSyncedHash) {
           const risk = Math.abs(rec.entryPrice - rec.stopLoss);
           const dupInBatch = acceptedCrossTf.some((kept) => {
-            if (kept.symbol !== rec.symbol || kept.direction !== rec.direction) return false;
-            if (kept.timeframe === rec.timeframe) return false;
+            if (kept.direction !== rec.direction) return false;
+            if (areCorrelatedInstruments(kept.symbol, rec.symbol)) {
+              return Math.abs(kept.entryTime - rec.entryTime) <= CORRELATED_PAIR_SHEET_LOCK_MS;
+            }
+            if (kept.symbol !== rec.symbol || kept.timeframe === rec.timeframe) return false;
             if (Math.abs(kept.entryTime - rec.entryTime) > CROSS_TF_SHEET_LOCK_MS) return false;
             const keptRisk = Math.abs(kept.entryPrice - kept.stopLoss);
             const tol = Math.max(

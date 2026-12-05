@@ -642,6 +642,9 @@ export function buildAdvancedSRReport(params: {
   activeSnapshot: AnalysisSnapshot;
   mtfSnapshots: Array<{ timeframe: Timeframe; snapshot: AnalysisSnapshot | null }>;
   dailyCandles?: Candle[];
+  backtestCandles?: Candle[];
+  backtestDailyCandles?: Candle[];
+  backtestMtfCandles?: Array<{ timeframe: Timeframe; candles: Candle[] }>;
   smartAlertConfig?: SmartAlertConfig;
   includeCausalBacktest?: boolean;
 }): AdvancedSRReport {
@@ -649,6 +652,9 @@ export function buildAdvancedSRReport(params: {
     activeSnapshot,
     mtfSnapshots,
     dailyCandles = [],
+    backtestCandles,
+    backtestDailyCandles,
+    backtestMtfCandles,
     smartAlertConfig,
     includeCausalBacktest = true,
   } = params;
@@ -690,13 +696,14 @@ export function buildAdvancedSRReport(params: {
   const vpPeriodAnchorTime = barIntervalSec > 4 * 3600 ? weekAnchorTime : dayAnchorTime;
 
   for (const sr of activeSnapshot.supportResistance) {
+    if (sr.source === 'session_hl') continue;
     candidates.push({
       price: sr.midpoint,
       upper: sr.upper,
       lower: sr.lower,
       time: sr.firstDetection,
       timeframe,
-      source: sr.source === 'pivot' ? 'Pivot' : sr.source === 'session_hl' ? 'Session H/L' : 'LTF Swing',
+      source: sr.source === 'pivot' ? 'Pivot' : 'LTF Swing',
       label: sr.label,
       weight: Math.round(sr.strengthScore * 0.4),
     });
@@ -780,6 +787,7 @@ export function buildAdvancedSRReport(params: {
                 ? 24
                 : 14;
     for (const sr of entry.snapshot.supportResistance) {
+      if (sr.source === 'session_hl') continue;
       candidates.push({
         price: sr.midpoint,
         upper: sr.upper,
@@ -883,8 +891,12 @@ export function buildAdvancedSRReport(params: {
     }
   }
 
-  // Session Highs / Lows
+  // Session Highs / Lows (deduplicated per session anchor label so only 1 zone per session H/L anchor)
+  const seenSessionLabels = new Set<string>();
   for (const sl of sessionLevels) {
+    const norm = sl.label.trim().toLowerCase();
+    if (seenSessionLabels.has(norm)) continue;
+    seenSessionLabels.add(norm);
     candidates.push({
       price: sl.price,
       time: Math.max(firstTime, sl.startTime ?? firstTime),
@@ -1306,7 +1318,14 @@ export function buildAdvancedSRReport(params: {
     ];
     uniqueSources.sort((a, b) => priorityOrder.indexOf(a) - priorityOrder.indexOf(b));
 
-    const leadCandidate = group.find((g) => g.source !== 'LTF Swing') ?? group[0];
+    const isSessionLeadLabel = (lbl: string) =>
+      /^(Asian|London|New York)\s+(High|Low)$/i.test(lbl.trim());
+    const preferredLead =
+      group.find((g) => g.source !== 'LTF Swing' && !isSessionLeadLabel(g.label)) ??
+      group.find((g) => g.source !== 'LTF Swing') ??
+      group[0];
+    const sessionLead = group.find((g) => isSessionLeadLabel(g.label));
+    const leadCandidate = sessionLead && preferredLead.source === 'LTF Swing' ? sessionLead : preferredLead;
     const baseName = isFlip
       ? `${flipDirection === 'R_TO_S' ? 'R→S Flip' : 'S→R Flip'} · ${leadCandidate.label}`
       : leadCandidate.label;
@@ -1357,7 +1376,7 @@ export function buildAdvancedSRReport(params: {
     });
   }
 
-  // Prefer higher quality & active zones with clean visual separation so boxes never pile up
+  // Prefer higher quality & active zones with strict [lower, upper] interval non-overlap and midpoint separation
   zones.sort(
     (a, b) =>
       (b.status === 'Invalidated' ? 0 : 1) - (a.status === 'Invalidated' ? 0 : 1) ||
@@ -1368,14 +1387,28 @@ export function buildAdvancedSRReport(params: {
   const separatedZones: AdvancedSRZone[] = [];
   const minAnyDist = Math.max(safePrice * 0.0015, safeAtr * 0.85);
   const minSameKindDist = Math.max(safePrice * 0.0022, safeAtr * 1.15);
+  const minEdgeGap = Math.max(safePrice * 0.0003, safeAtr * 0.12);
+  const usedSessionBaseAnchors = new Set<string>();
+  const extractSessionAnchor = (label: string): string | null => {
+    const m = label.match(/(Asian|London|New York)\s+(High|Low)/i);
+    return m ? `${m[1].toLowerCase()}:${m[2].toLowerCase()}` : null;
+  };
   for (const z of zones) {
     const tooClose = separatedZones.some((kept) => {
+      const intervalsOverlap = !(z.lower > kept.upper + minEdgeGap || z.upper < kept.lower - minEdgeGap);
+      if (intervalsOverlap) return true;
       const dist = Math.abs(kept.midpoint - z.midpoint);
       if (dist < minAnyDist) return true;
       if (kept.kind === z.kind && !kept.isFlip && !z.isFlip && dist < minSameKindDist) return true;
       return false;
     });
-    if (!tooClose) separatedZones.push(z);
+    if (tooClose) continue;
+    const sessKey = extractSessionAnchor(z.label);
+    if (sessKey && usedSessionBaseAnchors.has(sessKey)) {
+      continue;
+    }
+    if (sessKey) usedSessionBaseAnchors.add(sessKey);
+    separatedZones.push(z);
   }
 
   // Balance top clear Supports below price and top clear Resistances above price
@@ -1511,24 +1544,34 @@ export function buildAdvancedSRReport(params: {
   });
 
   const resolvedDailyCandles =
-    dailyCandles.length > 0
-      ? dailyCandles
-      : timeframe === '1D'
-        ? candles
-        : mtfSnapshots.find((m) => m.timeframe === '1D')?.snapshot?.candles ?? [];
+    backtestDailyCandles && backtestDailyCandles.length > 0
+      ? backtestDailyCandles
+      : dailyCandles.length > 0
+        ? dailyCandles
+        : timeframe === '1D'
+          ? candles
+          : mtfSnapshots.find((m) => m.timeframe === '1D')?.snapshot?.candles ?? [];
+
+  const causalBacktestCandles =
+    backtestCandles && backtestCandles.length > candles.length ? backtestCandles : candles;
+
+  const causalBacktestMtf =
+    backtestMtfCandles && backtestMtfCandles.length > 0
+      ? backtestMtfCandles
+      : mtfSnapshots
+          .filter((m) => m.snapshot && m.snapshot.candles.length > 0)
+          .map((m) => ({
+            timeframe: m.timeframe,
+            candles: m.snapshot!.candles,
+          }));
 
   const causalBacktest = includeCausalBacktest
     ? runCausalSRBacktest({
         symbol,
         timeframe,
-        candles,
+        candles: causalBacktestCandles,
         dailyCandles: resolvedDailyCandles,
-        mtfCandles: mtfSnapshots
-          .filter((m) => m.snapshot && m.snapshot.candles.length > 0)
-          .map((m) => ({
-            timeframe: m.timeframe,
-            candles: m.snapshot!.candles,
-          })),
+        mtfCandles: causalBacktestMtf,
         config: smartAlertConfig,
         maxRecords: 80,
       })
@@ -1566,6 +1609,7 @@ export function buildAdvancedSRReport(params: {
     breakoutRetestMarkers: breakoutRetest.markers,
     trendlineConfluences: breakoutRetest.trendlineConfluences,
     smartSetups: breakoutRetest.setups,
+    marketContext: breakoutRetest.marketContext,
     historicalSignals: causalBacktest ? causalBacktest.signals : [],
     historicalAccuracy: causalBacktest ? causalBacktest.accuracy : computeSRAccuracyStats([]),
     generatedAt: Date.now(),

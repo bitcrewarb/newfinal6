@@ -325,4 +325,88 @@ describe('SRGoogleSheetSyncService', () => {
     // lowRrRecord skipped (<1.5 R:R), 4H excluded by 5m/15m/1H Sheet filter, and only higher-quality 15m peer syncs
     expect(sentBody.rows.map((r) => r.signalId)).toEqual([sig15mPeer.dedupeKey]);
   });
+
+  it('enforces 60-minute cross-TF lock (15m vs 1H) and 30-minute correlated-pair lock (BTCUSDT vs ETHUSDT)', async () => {
+    const store = createTempStore();
+    const service = new SRGoogleSheetSyncService(store);
+    const webhookUrl = 'https://script.google.com/macros/s/AKfycbLock60Corr/exec';
+
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { rows?: unknown[] };
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          inserted: body.rows?.length ?? 0,
+          updated: 0,
+          totalRows: body.rows?.length ?? 0,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    service.updateConfig({
+      enabled: true,
+      webhookUrl,
+      timeframes: ['5m', '15m', '1H'],
+    });
+
+    const t0 = 1733270400000;
+    const btc1H = makeRecord({
+      id: 'sig-btc-1h',
+      dedupeKey: 'BTCUSDT:1H:z1:BUY:RETEST_CONFIRMED:500',
+      symbol: 'BTCUSDT',
+      timeframe: '1H',
+      direction: 'BUY',
+      confluenceScore: 91,
+      riskRewardRatio: 2.0,
+      entryPrice: 90000,
+      entryZone: { lower: 89900, upper: 90100 },
+      stopLoss: 89400,
+      tp1: 91200,
+      tp2: 92400,
+      entryTime: t0,
+    });
+    // 50 minutes later on 15m at same level -> locked out by 60m cross-TF window
+    const btc15m50MinLater = makeRecord({
+      id: 'sig-btc-15m',
+      dedupeKey: 'BTCUSDT:15m:z1:BUY:RETEST_CONFIRMED:501',
+      symbol: 'BTCUSDT',
+      timeframe: '15m',
+      direction: 'BUY',
+      confluenceScore: 84,
+      riskRewardRatio: 1.8,
+      entryPrice: 90010,
+      entryZone: { lower: 89910, upper: 90110 },
+      stopLoss: 89410,
+      tp1: 91090,
+      tp2: 92100,
+      entryTime: t0 + 50 * 60_000,
+    });
+    // 15 minutes later on correlated ETHUSDT same BUY direction -> suppressed by 30m correlated lock
+    const eth15mCorr = makeRecord({
+      id: 'sig-eth-corr',
+      dedupeKey: 'ETHUSDT:15m:z2:BUY:RETEST_CONFIRMED:502',
+      symbol: 'ETHUSDT',
+      timeframe: '15m',
+      direction: 'BUY',
+      confluenceScore: 83,
+      riskRewardRatio: 1.9,
+      entryPrice: 3500,
+      entryZone: { lower: 3490, upper: 3510 },
+      stopLoss: 3470,
+      tp1: 3557,
+      tp2: 3600,
+      entryTime: t0 + 15 * 60_000,
+    });
+
+    const readyKeys = new Set([btc1H.dedupeKey, btc15m50MinLater.dedupeKey, eth15mCorr.dedupeKey]);
+    const res = await service.syncNow([btc1H, btc15m50MinLater, eth15mCorr], readyKeys);
+    expect(res.ok).toBe(true);
+    expect(res.syncedCount).toBe(1);
+    const sentBody = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body ?? '{}')) as {
+      rows: Array<{ signalId: string }>;
+    };
+    expect(sentBody.rows.map((r) => r.signalId)).toEqual([btc1H.dedupeKey]);
+  });
 });

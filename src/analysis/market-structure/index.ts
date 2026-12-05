@@ -51,8 +51,6 @@ export function labelSwingStructure(
     let trend: 'bullish' | 'bearish' | 'consolidation' = 'consolidation';
     if (lastHighLabel === 'HH' && lastLowLabel === 'HL') trend = 'bullish';
     else if (lastHighLabel === 'LH' && lastLowLabel === 'LL') trend = 'bearish';
-    else if (lastHighLabel === 'HH' && prevLow !== null) trend = 'bullish';
-    else if (lastLowLabel === 'LL' && prevHigh !== null) trend = 'bearish';
 
     return { out, trend, lastLabel };
   };
@@ -86,12 +84,40 @@ export function buildMarketStructureState(
     (s) => s.scope === 'external' && s.kind === 'low' && s.confirmationStatus === 'confirmed'
   );
 
-  // Use latest confirmed structure breaks to refine active trend
-  const latestExtBreak = [...breaks].reverse().find((b) => b.scope === 'external');
-  const refinedTrend = latestExtBreak ? latestExtBreak.direction : externalTrend;
+  // Use latest confirmed structure breaks to refine active trend without contradicting confirmed swings
+  const confirmedExtBreaks = breaks.filter(
+    (b) => b.scope === 'external' && b.confirmationStatus === 'confirmed'
+  );
+  const latestExtBreak =
+    confirmedExtBreaks.length > 0 ? confirmedExtBreaks[confirmedExtBreaks.length - 1] : undefined;
+  let refinedTrend: 'bullish' | 'bearish' | 'consolidation' = latestExtBreak
+    ? latestExtBreak.direction
+    : externalTrend;
+  if (
+    latestExtBreak &&
+    externalTrend !== 'consolidation' &&
+    latestExtBreak.direction !== externalTrend
+  ) {
+    refinedTrend = 'consolidation';
+  } else if (!latestExtBreak) {
+    refinedTrend = externalTrend;
+  }
 
-  const latestIntBreak = [...breaks].reverse().find((b) => b.scope === 'internal');
-  const refinedInternal = latestIntBreak ? latestIntBreak.direction : internalTrend;
+  const confirmedIntBreaks = breaks.filter(
+    (b) => b.scope === 'internal' && b.confirmationStatus === 'confirmed'
+  );
+  const latestIntBreak =
+    confirmedIntBreaks.length > 0 ? confirmedIntBreaks[confirmedIntBreaks.length - 1] : undefined;
+  let refinedInternal: 'bullish' | 'bearish' | 'consolidation' = latestIntBreak
+    ? latestIntBreak.direction
+    : internalTrend;
+  if (
+    latestIntBreak &&
+    internalTrend !== 'consolidation' &&
+    latestIntBreak.direction !== internalTrend
+  ) {
+    refinedInternal = 'consolidation';
+  }
 
   return {
     symbol,

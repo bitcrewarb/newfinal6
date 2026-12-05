@@ -1,3 +1,4 @@
+import { areCorrelatedInstruments } from '../../analysis/sr-signals/edge-filters.ts';
 import { isStrictAPlusSRSetup } from '../../analysis/sr-signals/history.ts';
 import type {
   AlertNotification,
@@ -9,7 +10,8 @@ import type {
 import { DEFAULT_SMART_ALERT_CONFIG, TIMEFRAME_SECONDS } from '../../shared/constants/index.ts';
 import type { PlatformSqliteStore } from '../../storage/platform-db.ts';
 
-const CROSS_TF_LOCK_WINDOW_MS = 35 * 60 * 1000;
+const CROSS_TF_LOCK_WINDOW_MS = 60 * 60 * 1000;
+const CORRELATED_PAIR_LOCK_WINDOW_MS = 30 * 60 * 1000;
 
 function getSetupRefTimeMs(setup: SmartTradeSetupAlert): number {
   return setup.retestTime ?? setup.triggeredAt ?? setup.breakoutTime ?? setup.detectedAt;
@@ -55,6 +57,19 @@ export function isCrossTimeframeDuplicateSetup(
   return Math.abs(a.entryPrice - b.entryPrice) <= tol;
 }
 
+export function isCorrelatedPeerDuplicateSetup(
+  a: SmartTradeSetupAlert,
+  b: SmartTradeSetupAlert
+): boolean {
+  if (a.direction !== b.direction || !areCorrelatedInstruments(a.symbol, b.symbol)) {
+    return false;
+  }
+  if (a.stage !== 'RETEST_CONFIRMED' || b.stage !== 'RETEST_CONFIRMED') {
+    return false;
+  }
+  return Math.abs(getSetupRefTimeMs(a) - getSetupRefTimeMs(b)) <= CORRELATED_PAIR_LOCK_WINDOW_MS;
+}
+
 export function isSetupMissedByPriceMove(
   setup: SmartTradeSetupAlert,
   price: number,
@@ -88,6 +103,7 @@ export function isSetupMissedByPriceMove(
   const tfMs = (TIMEFRAME_SECONDS[setup.timeframe] ?? 900) * 1000;
   const elapsedMs = Math.max(0, nowMs - getSetupRefTimeMs(setup));
   if (
+    movedInFavor &&
     elapsedMs >= tfMs * 3 &&
     distFromZone > Math.max(risk * 0.35, zoneWidth * 0.8, setup.entryPrice * 0.0006)
   ) {
@@ -465,6 +481,25 @@ export class SmartAlertManager {
         }
       }
 
+      if (
+        this.config.strictAPlusMode !== false &&
+        (existing.levelStrength !== 'Strong' ||
+          existing.levelTier === 'B' ||
+          existing.levelTier === 'C')
+      ) {
+        const updated: SmartTradeSetupAlert = {
+          ...existing,
+          status: 'EXPIRED',
+          updatedAt: nowMs,
+          expiredAt: nowMs,
+          expiryReason: 'Filtered by Strict A+ Accuracy Mode (S/A levels only)',
+        };
+        this.alertsByDedupeKey.set(key, updated);
+        this.store?.upsertSmartAlert(updated);
+        changed = true;
+        continue;
+      }
+
       if (existing.stage === 'RETEST_CONFIRMED' && existing.status === 'TRIGGERED') {
         const failedStrict = this.config.strictAPlusMode !== false && !isStrictAPlusSRSetup(existing);
         const agedOut = nowMs - getSetupRefTimeMs(existing) > this.getRetestExpiryMs(existing.timeframe);
@@ -474,6 +509,11 @@ export class SmartAlertManager {
             (s.direction === existing.direction &&
               (s.sourceId === existing.sourceId || isNearEntry(existing, s)))
         );
+        const opposingIncomingTriggered = incomingRetests.find(
+          (s) =>
+            s.direction !== existing.direction &&
+            getSmartSetupQualityScore(s) >= getSmartSetupQualityScore(existing)
+        );
         const ezLower = Math.min(existing.entryZone.lower, existing.entryZone.upper);
         const ezUpper = Math.max(existing.entryZone.lower, existing.entryZone.upper);
         const priceInsideEntryZone =
@@ -481,17 +521,24 @@ export class SmartAlertManager {
           Number.isFinite(currentPrice) &&
           currentPrice >= ezLower &&
           currentPrice <= ezUpper;
+        const staleDropped =
+          !stillActiveInFreshEval &&
+          (!priceInsideEntryZone ||
+            nowMs - getSetupRefTimeMs(existing) >
+              (TIMEFRAME_SECONDS[existing.timeframe] ?? 900) * 1000);
 
-        if (failedStrict || agedOut || (!stillActiveInFreshEval && !priceInsideEntryZone)) {
+        if (failedStrict || agedOut || Boolean(opposingIncomingTriggered) || staleDropped) {
           const reason = failedStrict
             ? 'Filtered by Strict A+ Accuracy Mode'
             : agedOut
               ? 'Trade entry window expired'
-              : 'Setup invalidated or price left entry zone';
+              : opposingIncomingTriggered
+                ? `Superseded by opposing ${opposingIncomingTriggered.direction} setup`
+                : 'Setup invalidated or replaced in fresh bar evaluation';
           const updated: SmartTradeSetupAlert = {
             ...existing,
             status: 'EXPIRED',
-            confirmationStatusLabel: !stillActiveInFreshEval && !priceInsideEntryZone
+            confirmationStatusLabel: staleDropped && !priceInsideEntryZone
               ? 'Missed (Price Moved)'
               : existing.confirmationStatusLabel,
             updatedAt: nowMs,
@@ -519,15 +566,23 @@ export class SmartAlertManager {
       }
     }
 
-    // Reconcile incoming setups (deduplicate by dedupeKey, cross-source proximity, cross-timeframe lock, and A+ accuracy mode)
+    // Reconcile incoming setups (deduplicate by dedupeKey, cross-source proximity, cross-direction arbitration, cross-timeframe lock, and A+ accuracy mode)
     for (const incoming of setups) {
-      if (
-        this.config.strictAPlusMode !== false &&
-        incoming.stage === 'RETEST_CONFIRMED' &&
-        incoming.status === 'TRIGGERED' &&
-        !isStrictAPlusSRSetup(incoming)
-      ) {
-        continue;
+      if (this.config.strictAPlusMode !== false) {
+        if (
+          incoming.levelStrength !== 'Strong' ||
+          incoming.levelTier === 'B' ||
+          incoming.levelTier === 'C'
+        ) {
+          continue;
+        }
+        if (
+          incoming.stage === 'RETEST_CONFIRMED' &&
+          incoming.status === 'TRIGGERED' &&
+          !isStrictAPlusSRSetup(incoming)
+        ) {
+          continue;
+        }
       }
       if (
         typeof currentPrice === 'number' &&
@@ -538,22 +593,82 @@ export class SmartAlertManager {
         continue;
       }
 
+      // Cross-direction & Cross-timeframe arbitration on active/triggered setups
+      let blockedByOpposingOrCrossTf = false;
+      if (incoming.status !== 'EXPIRED') {
+        const stageRank = (s: SmartTradeSetupAlert) =>
+          s.stage === 'RETEST_CONFIRMED' ? 3 : s.stage === 'BREAKOUT_CONFIRMED' ? 2 : 1;
+
+        for (const [k, candidate] of this.alertsByDedupeKey.entries()) {
+          if (candidate.status === 'EXPIRED') continue;
+          if (candidate.symbol !== incoming.symbol) continue;
+
+          // Same timeframe opposing direction -> only one active direction on (symbol, timeframe)
+          if (candidate.timeframe === incoming.timeframe && candidate.direction !== incoming.direction) {
+            const incomingWins =
+              stageRank(incoming) > stageRank(candidate) ||
+              (stageRank(incoming) === stageRank(candidate) &&
+                getSmartSetupQualityScore(incoming) > getSmartSetupQualityScore(candidate));
+            if (incomingWins) {
+              const superseded: SmartTradeSetupAlert = {
+                ...candidate,
+                status: 'EXPIRED',
+                updatedAt: nowMs,
+                expiredAt: nowMs,
+                expiryReason: `Arbitrated out by higher-conviction ${incoming.direction} setup`,
+              };
+              this.alertsByDedupeKey.set(k, superseded);
+              this.store?.upsertSmartAlert(superseded);
+              changed = true;
+            } else {
+              blockedByOpposingOrCrossTf = true;
+              break;
+            }
+            continue;
+          }
+
+          // Cross-timeframe opposing TRIGGERED guard (stronger HTF setup blocks weaker LTF counter-trade)
+          if (
+            candidate.timeframe !== incoming.timeframe &&
+            candidate.direction !== incoming.direction &&
+            candidate.stage === 'RETEST_CONFIRMED' &&
+            candidate.status === 'TRIGGERED' &&
+            incoming.stage === 'RETEST_CONFIRMED' &&
+            incoming.status === 'TRIGGERED' &&
+            (TIMEFRAME_SECONDS[candidate.timeframe] ?? 0) > (TIMEFRAME_SECONDS[incoming.timeframe] ?? 0) &&
+            Math.abs(getSetupRefTimeMs(candidate) - getSetupRefTimeMs(incoming)) <= CROSS_TF_LOCK_WINDOW_MS &&
+            incoming.marketContextState !== 'TRANSITIONING' &&
+            getSmartSetupQualityScore(candidate) >= getSmartSetupQualityScore(incoming)
+          ) {
+            blockedByOpposingOrCrossTf = true;
+            break;
+          }
+        }
+      }
+      if (blockedByOpposingOrCrossTf) {
+        continue;
+      }
+
       let existingKey = incoming.dedupeKey;
       let existing = this.alertsByDedupeKey.get(incoming.dedupeKey);
 
-      // Cross-Timeframe Duplicate Lock (~30 min window across timeframes on same symbol + direction + price level)
+      // Cross-Timeframe & Correlated-Pair Duplicate Lock (60m cross-TF, 30m correlated pair)
       let blockedByBetterCrossTf = false;
       if (!existing && incoming.status !== 'EXPIRED' && incoming.stage === 'RETEST_CONFIRMED') {
         for (const [k, candidate] of this.alertsByDedupeKey.entries()) {
           if (candidate.status === 'EXPIRED') continue;
-          if (!isCrossTimeframeDuplicateSetup(candidate, incoming)) continue;
+          const isCrossTf = isCrossTimeframeDuplicateSetup(candidate, incoming);
+          const isCorrPeer = !isCrossTf && isCorrelatedPeerDuplicateSetup(candidate, incoming);
+          if (!isCrossTf && !isCorrPeer) continue;
           if (getSmartSetupQualityScore(incoming) > getSmartSetupQualityScore(candidate)) {
             const superseded: SmartTradeSetupAlert = {
               ...candidate,
               status: 'EXPIRED',
               updatedAt: nowMs,
               expiredAt: nowMs,
-              expiryReason: `Replaced by higher-quality ${incoming.timeframe} signal on same level`,
+              expiryReason: isCorrPeer
+                ? `Replaced by higher-quality ${incoming.symbol} ${incoming.timeframe} correlated setup`
+                : `Replaced by higher-quality ${incoming.timeframe} signal on same level`,
             };
             this.alertsByDedupeKey.set(k, superseded);
             this.store?.upsertSmartAlert(superseded);

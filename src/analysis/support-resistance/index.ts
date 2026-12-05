@@ -273,10 +273,21 @@ export function detectSupportResistanceZones(
     .sort((a, b) => b.strengthScore - a.strengthScore || a.distancePercent - b.distancePercent);
 
   const separated: SRZone[] = [];
+  const minEdgeGap = Math.max(currentPrice * 0.0003, atr * 0.12);
+  const seenSessionLabels = new Set<string>();
   for (const z of validZones) {
-    if (!separated.some((k) => Math.abs(k.midpoint - z.midpoint) < minSpacing)) {
-      separated.push(z);
+    const overlapsExisting = separated.some(
+      (k) =>
+        Math.abs(k.midpoint - z.midpoint) < minSpacing ||
+        !(z.lower > k.upper + minEdgeGap || z.upper < k.lower - minEdgeGap)
+    );
+    if (overlapsExisting) continue;
+    if (z.source === 'session_hl') {
+      const key = z.label.trim().toLowerCase();
+      if (seenSessionLabels.has(key)) continue;
+      seenSessionLabels.add(key);
     }
+    separated.push(z);
   }
 
   const topSupports = separated

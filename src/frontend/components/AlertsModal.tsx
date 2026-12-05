@@ -98,18 +98,27 @@ export function AlertsModal({ onClose }: { onClose: () => void }) {
     );
   }, [alertRules]);
 
+  const eligibleSmartAlerts = useMemo(() => {
+    const strict = smartAlertConfig.strictAPlusMode !== false;
+    return smartAlerts.filter((a) => {
+      if (a.status === 'EXPIRED') return true;
+      if (!strict) return true;
+      return a.levelStrength === 'Strong' && a.levelTier !== 'B' && a.levelTier !== 'C';
+    });
+  }, [smartAlerts, smartAlertConfig.strictAPlusMode]);
+
   const smartCounts = useMemo(
     () => ({
-      ACTIVE: smartAlerts.filter((a) => a.status === 'ACTIVE').length,
-      TRIGGERED: smartAlerts.filter((a) => a.status === 'TRIGGERED').length,
-      EXPIRED: smartAlerts.filter((a) => a.status === 'EXPIRED').length,
+      ACTIVE: eligibleSmartAlerts.filter((a) => a.status === 'ACTIVE').length,
+      TRIGGERED: eligibleSmartAlerts.filter((a) => a.status === 'TRIGGERED').length,
+      EXPIRED: eligibleSmartAlerts.filter((a) => a.status === 'EXPIRED').length,
     }),
-    [smartAlerts]
+    [eligibleSmartAlerts]
   );
 
   const visibleSmartAlerts = useMemo(
-    () => smartAlerts.filter((a) => a.status === smartStatusTab),
-    [smartAlerts, smartStatusTab]
+    () => eligibleSmartAlerts.filter((a) => a.status === smartStatusTab),
+    [eligibleSmartAlerts, smartStatusTab]
   );
 
   const showStatus = (kind: 'success' | 'error', text: string) => {

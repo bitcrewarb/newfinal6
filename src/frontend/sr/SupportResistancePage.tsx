@@ -177,7 +177,7 @@ export function SupportResistancePage({
   const [aPlusOnly, setAPlusOnly] = useState<boolean>(() => loadStoredAPlusOnly());
   const [showWatchesAndPast, setShowWatchesAndPast] = useState(false);
   const [historySourceTab, setHistorySourceTab] = useState<'chart_replay' | 'live_ledger'>('chart_replay');
-  const [historyOutcomeFilter, setHistoryOutcomeFilter] = useState<'ALL' | 'WIN' | 'TP2' | 'LOSS' | 'OPEN'>('ALL');
+  const [historyOutcomeFilter, setHistoryOutcomeFilter] = useState<'ALL' | 'WIN' | 'TP2' | 'LOSS' | 'EXPIRED' | 'OPEN'>('ALL');
   const [historyAllMarkets, setHistoryAllMarkets] = useState(false);
   const [showAlertConfig, setShowAlertConfig] = useState(false);
   const [scanningAlerts, setScanningAlerts] = useState(false);
@@ -568,6 +568,7 @@ export function SupportResistancePage({
   const setupPassesQualityFilter = useCallback(
     (setup: SmartTradeSetupAlert) => {
       if (!aPlusOnly) return true;
+      if (setup.levelTier === 'B' || setup.levelTier === 'C') return false;
       if (setup.stage === 'RETEST_CONFIRMED') {
         return isStrictAPlusSRSetup(setup);
       }
@@ -768,18 +769,14 @@ export function SupportResistancePage({
 
   const backtestHistoryRecords = useMemo(() => {
     const list = activeReport?.historicalSignals ?? [];
-    return [...list]
-      .filter((r) => r.outcome !== 'EXPIRED')
-      .sort((a, b) => b.entryTime - a.entryTime);
+    return [...list].sort((a, b) => b.entryTime - a.entryTime);
   }, [activeReport]);
 
   const liveLedgerRecords = useMemo(() => {
     const scoped = historyAllMarkets
       ? srSignalHistory
       : srSignalHistory.filter((r) => r.symbol === symbol && r.timeframe === timeframe);
-    return [...scoped]
-      .filter((r) => r.outcome !== 'EXPIRED')
-      .sort((a, b) => b.entryTime - a.entryTime);
+    return [...scoped].sort((a, b) => b.entryTime - a.entryTime);
   }, [historyAllMarkets, srSignalHistory, symbol, timeframe]);
 
   const rawHistoryList = useMemo(() => {
@@ -788,26 +785,27 @@ export function SupportResistancePage({
 
   const filteredHistoryRecords = useMemo(() => {
     return rawHistoryList.filter((rec) => {
-      if (aPlusOnly && !(isSimple ? isStrictAPlusSRRecord(rec) : rec.isAPlus)) return false;
+      if (aPlusOnly && !isStrictAPlusSRRecord(rec)) return false;
       if (historyOutcomeFilter === 'WIN') {
         return rec.outcome === 'TP1_HIT' || rec.outcome === 'TP2_HIT' || rec.outcome === 'BE_AFTER_TP1';
       }
       if (historyOutcomeFilter === 'TP2') return rec.outcome === 'TP2_HIT';
       if (historyOutcomeFilter === 'LOSS') return rec.outcome === 'SL_HIT';
+      if (historyOutcomeFilter === 'EXPIRED') return rec.outcome === 'EXPIRED';
       if (historyOutcomeFilter === 'OPEN') return rec.outcome === 'OPEN';
       return true;
     });
-  }, [rawHistoryList, aPlusOnly, isSimple, historyOutcomeFilter]);
+  }, [rawHistoryList, aPlusOnly, historyOutcomeFilter]);
 
   const activeAccuracyStats: SRAccuracyStats = useMemo(() => {
     const scope = aPlusOnly
-      ? rawHistoryList.filter((r) => (isSimple ? isStrictAPlusSRRecord(r) : r.isAPlus))
+      ? rawHistoryList.filter((r) => isStrictAPlusSRRecord(r))
       : rawHistoryList;
     if (historySourceTab === 'chart_replay' && !aPlusOnly && activeReport?.historicalAccuracy) {
       return activeReport.historicalAccuracy;
     }
     return computeSRAccuracyStats(scope);
-  }, [rawHistoryList, aPlusOnly, isSimple, historySourceTab, activeReport]);
+  }, [rawHistoryList, aPlusOnly, historySourceTab, activeReport]);
 
   const priceCorridorPos = useMemo(() => {
     const sup = activeReport?.nearestSupport;
@@ -2427,20 +2425,23 @@ export function SupportResistancePage({
               <span className="mr-2 inline-block border border-[#222938] px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-[#38BDF8]">
                 {historySourceTab === 'chart_replay' ? 'Causal S&R Backtest' : 'Live Forward'}
               </span>
-              {activeAccuracyStats.closedSignals > 0 ? (
-                <span>
-                  Out of <strong className="text-[#E6EDF3]">{activeAccuracyStats.closedSignals}</strong> finished signals,{' '}
-                  <strong className="text-[#0ECB81]">{activeAccuracyStats.tp1Wins}</strong> hit Target 1 (
-                  <strong className="text-[#0ECB81]">{activeAccuracyStats.winRate.toFixed(1)}% win rate</strong>) · Average gain{' '}
-                  <strong className={activeAccuracyStats.avgRealizedR >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'}>
-                    {activeAccuracyStats.avgRealizedR >= 0 ? '+' : ''}
-                    {activeAccuracyStats.avgRealizedR.toFixed(2)}x risk
-                  </strong>
-                  {activeAccuracyStats.expiredCount > 0
-                    ? ` (includes ${activeAccuracyStats.expiredCount} timed-out flat exits)`
-                    : ''}.
-                </span>
-              ) : (
+              {activeAccuracyStats.closedSignals > 0 ? (() => {
+                const netAvg = activeAccuracyStats.netAvgRealizedR ?? activeAccuracyStats.avgRealizedR;
+                return (
+                  <span>
+                    Out of <strong className="text-[#E6EDF3]">{activeAccuracyStats.closedSignals}</strong> finished signals,{' '}
+                    <strong className="text-[#0ECB81]">{activeAccuracyStats.tp1Wins}</strong> hit Target 1 (
+                    <strong className="text-[#0ECB81]">{activeAccuracyStats.winRate.toFixed(1)}% win rate</strong>) · Net avg after costs{' '}
+                    <strong className={netAvg >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'}>
+                      {netAvg >= 0 ? '+' : ''}
+                      {netAvg.toFixed(2)}x risk
+                    </strong>
+                    {activeAccuracyStats.expiredCount > 0
+                      ? ` (includes ${activeAccuracyStats.expiredCount} timed-out exits)`
+                      : ''}.
+                  </span>
+                );
+              })() : (
                 <span>
                   Tracking {activeAccuracyStats.openSignals} open confirmed signal(s) right now — results update automatically as candles close.
                 </span>
@@ -2487,45 +2488,55 @@ export function SupportResistancePage({
               </div>
             </div>
 
-            <div className="border border-[#222938] bg-[#0B0E14] px-3 py-2.5">
-              <div className="font-sans text-[11px] text-[#8B949E]">
-                {isSimple ? 'Avg Gain per Trade' : 'Avg Net Return'}
-              </div>
-              <div
-                className={`mt-1 text-lg font-semibold ${
-                  activeAccuracyStats.avgRealizedR > 0
-                    ? 'text-[#0ECB81]'
-                    : activeAccuracyStats.avgRealizedR < 0
-                      ? 'text-[#F6465D]'
-                      : 'text-[#E6EDF3]'
-                }`}
-              >
-                {activeAccuracyStats.closedSignals > 0
-                  ? `${activeAccuracyStats.avgRealizedR >= 0 ? '+' : ''}${activeAccuracyStats.avgRealizedR.toFixed(2)}${isSimple ? 'x' : 'R'}`
-                  : '—'}
-              </div>
-              <div className="text-[10px] text-[#8B949E]">
-                {isSimple
-                  ? `Best +${activeAccuracyStats.avgMfeR.toFixed(1)}x · Dip -${activeAccuracyStats.avgMaeR.toFixed(1)}x`
-                  : `MFE +${activeAccuracyStats.avgMfeR.toFixed(2)}R · MAE -${activeAccuracyStats.avgMaeR.toFixed(2)}R`}
-              </div>
-            </div>
+            {(() => {
+              const netAvg = activeAccuracyStats.netAvgRealizedR ?? activeAccuracyStats.avgRealizedR;
+              const netTotal = activeAccuracyStats.netTotalR ?? 0;
+              const avgCost = activeAccuracyStats.avgEstimatedCostR ?? 0;
+              return (
+                <div className="border border-[#222938] bg-[#0B0E14] px-3 py-2.5">
+                  <div className="font-sans text-[11px] text-[#8B949E]">
+                    {isSimple ? 'Net Gain per Trade' : 'Net Return (After Costs)'}
+                  </div>
+                  <div
+                    className={`mt-1 text-lg font-semibold ${
+                      netAvg > 0
+                        ? 'text-[#0ECB81]'
+                        : netAvg < 0
+                          ? 'text-[#F6465D]'
+                          : 'text-[#E6EDF3]'
+                    }`}
+                  >
+                    {activeAccuracyStats.closedSignals > 0
+                      ? `${netAvg >= 0 ? '+' : ''}${netAvg.toFixed(2)}${isSimple ? 'x' : 'R'}`
+                      : '—'}
+                  </div>
+                  <div className="text-[10px] text-[#8B949E]">
+                    {isSimple
+                      ? `Best +${activeAccuracyStats.avgMfeR.toFixed(1)}x · Dip -${activeAccuracyStats.avgMaeR.toFixed(1)}x`
+                      : `Net ${netTotal >= 0 ? '+' : ''}${netTotal.toFixed(1)}R · Cost ~${avgCost.toFixed(2)}R · Gross ${activeAccuracyStats.avgRealizedR >= 0 ? '+' : ''}${activeAccuracyStats.avgRealizedR.toFixed(2)}R`}
+                  </div>
+                </div>
+              );
+            })()}
 
-            {!isSimple && (
-              <div className="border border-[#222938] bg-[#0B0E14] px-3 py-2.5">
-                <div className="font-sans text-[11px] text-[#8B949E]">Profit Factor</div>
-                <div className="mt-1 text-lg font-semibold text-[#E6EDF3]">
-                  {activeAccuracyStats.profitFactor !== null
-                    ? activeAccuracyStats.profitFactor.toFixed(2)
-                    : '—'}
+            {!isSimple && (() => {
+              const netPf = activeAccuracyStats.netProfitFactor ?? activeAccuracyStats.profitFactor;
+              return (
+                <div className="border border-[#222938] bg-[#0B0E14] px-3 py-2.5">
+                  <div className="font-sans text-[11px] text-[#8B949E]">Profit Factor (Net)</div>
+                  <div className="mt-1 text-lg font-semibold text-[#E6EDF3]">
+                    {netPf !== null ? netPf.toFixed(2) : '—'}
+                  </div>
+                  <div className="text-[10px] text-[#8B949E]">
+                    {activeAccuracyStats.profitFactor !== null
+                      ? `Gross PF ${activeAccuracyStats.profitFactor.toFixed(2)}${activeAccuracyStats.avgBarsToOutcome !== null ? ` · ${activeAccuracyStats.avgBarsToOutcome}b avg` : ''}`
+                      : activeAccuracyStats.avgBarsToOutcome !== null
+                        ? `Avg ${activeAccuracyStats.avgBarsToOutcome} bars to exit`
+                        : 'Waiting for resolved trades'}
+                  </div>
                 </div>
-                <div className="text-[10px] text-[#8B949E]">
-                  {activeAccuracyStats.avgBarsToOutcome !== null
-                    ? `Avg ${activeAccuracyStats.avgBarsToOutcome} bars to exit`
-                    : 'Waiting for resolved trades'}
-                </div>
-              </div>
-            )}
+              );
+            })()}
 
             <div className="border border-[#222938] bg-[#0B0E14] px-3 py-2.5">
               <div className="font-sans text-[11px] text-[#8B949E]">
@@ -2595,6 +2606,7 @@ export function SupportResistancePage({
                   ['WIN', isSimple ? 'Winners' : 'Winners (TP1+)'],
                   ['TP2', isSimple ? 'Target 2' : 'Full TP2'],
                   ['LOSS', isSimple ? 'Stopped Out' : 'Stopped (SL)'],
+                  ['EXPIRED', isSimple ? 'Timed Out' : 'Expired'],
                   ['OPEN', isSimple ? 'Running' : 'Open'],
                 ] as const
               ).map(([code, label]) => (
@@ -2740,17 +2752,26 @@ export function SupportResistancePage({
                           >
                             {outcomeText}
                           </span>
-                          {rec.realizedR !== null && (
-                            <span
-                              className={`ml-1.5 ${
-                                rec.realizedR >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
-                              }`}
-                            >
-                              ({rec.realizedR >= 0 ? '+' : ''}
-                              {rec.realizedR.toFixed(2)}
-                              {isSimple ? 'x' : 'R'})
-                            </span>
-                          )}
+                          {(() => {
+                            const displayR = rec.netRealizedR ?? rec.realizedR;
+                            if (displayR === null) return null;
+                            return (
+                              <span
+                                className={`ml-1.5 ${
+                                  displayR >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
+                                }`}
+                                title={
+                                  rec.realizedR !== null && rec.netRealizedR !== undefined && rec.netRealizedR !== null
+                                    ? `Gross ${rec.realizedR >= 0 ? '+' : ''}${rec.realizedR.toFixed(2)}R · Est. Cost ${(rec.estimatedCostR ?? 0).toFixed(2)}R`
+                                    : undefined
+                                }
+                              >
+                                ({displayR >= 0 ? '+' : ''}
+                                {displayR.toFixed(2)}
+                                {isSimple ? 'x' : 'R'})
+                              </span>
+                            );
+                          })()}
                         </td>
                         {!isSimple && (
                           <td className="px-3 py-2 text-[#8B949E] whitespace-nowrap">

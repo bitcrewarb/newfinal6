@@ -36,9 +36,8 @@ export function computeAverageVolume(candles: Candle[], period = 20): number {
 
 /**
  * Non-repainting swing high/low detector.
- * A swing at index `i` is ONLY confirmed when `rightBars` closed candles exist after `i`
- * (i.e. i + rightBars <= lastClosedIndex). If fewer closed bars exist (but >= 1),
- * it may be emitted as `provisional` when settings.showProvisional is true.
+ * Evaluates strictly over closed candles and checks a fixed right confirmation window
+ * of `pivotConfirmationCandles` bars so confirmed swings never repaint when later bars arrive.
  */
 export function detectSwingPoints(
   candles: Candle[],
@@ -46,7 +45,11 @@ export function detectSwingPoints(
   timeframe: Timeframe,
   settings: TechnicalSettings
 ): SwingPoint[] {
-  const closedCount = candles.filter((c) => c.isClosed).length;
+  let closedEnd = candles.length;
+  while (closedEnd > 0 && !candles[closedEnd - 1].isClosed) {
+    closedEnd--;
+  }
+  const effectiveClosedEnd = closedEnd > 0 ? closedEnd : candles.length;
   const left = Math.max(2, settings.swingSensitivity);
   const rightConfirm = Math.max(1, settings.pivotConfirmationCandles);
   const internalLeft = Math.max(2, Math.floor(left / 2));
@@ -54,12 +57,15 @@ export function detectSwingPoints(
   const swings: SwingPoint[] = [];
 
   const scan = (lookbackLeft: number, scope: 'external' | 'internal') => {
-    for (let i = lookbackLeft; i < candles.length; i++) {
+    for (let i = lookbackLeft; i < effectiveClosedEnd; i++) {
       const candidate = candles[i];
-      const closedRightBars = Math.max(0, closedCount - 1 - i);
-      const maxCheckRight = Math.min(lookbackLeft, candles.length - 1 - i);
+      if (!candidate.isClosed && closedEnd > 0) continue;
+      const closedRightBars = Math.max(0, effectiveClosedEnd - 1 - i);
+      const isConfirmed = closedRightBars >= rightConfirm;
+      if (!isConfirmed && !settings.showProvisional) continue;
 
-      if (maxCheckRight < 1) continue;
+      const rightWindow = isConfirmed ? rightConfirm : closedRightBars;
+      if (rightWindow < 1) continue;
 
       let isHigh = true;
       let isLow = true;
@@ -69,19 +75,16 @@ export function detectSwingPoints(
         if (candles[j].low <= candidate.low) isLow = false;
       }
 
-      for (let j = i + 1; j <= i + maxCheckRight; j++) {
+      for (let j = i + 1; j <= i + rightWindow; j++) {
         if (candles[j].high > candidate.high) isHigh = false;
         if (candles[j].low < candidate.low) isLow = false;
       }
 
       if (!isHigh && !isLow) continue;
 
-      const isConfirmed = closedRightBars >= rightConfirm && maxCheckRight >= rightConfirm;
-      if (!isConfirmed && !settings.showProvisional) continue;
-
-      const confirmationCandleIdx = Math.min(candles.length - 1, i + rightConfirm);
+      const confirmationCandleIdx = Math.min(effectiveClosedEnd - 1, i + rightConfirm);
       const confirmationTime = isConfirmed ? candles[confirmationCandleIdx].time : null;
-      const detectionTime = confirmationTime ?? candles[candles.length - 1].time;
+      const detectionTime = confirmationTime ?? candles[effectiveClosedEnd - 1].time;
 
       if (isHigh) {
         swings.push({

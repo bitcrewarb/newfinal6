@@ -31,7 +31,10 @@ import { TradeJournalService } from '../journal/service.ts';
 import { evaluateMarketDataIntegrity } from '../market-data/integrity/index.ts';
 import { MarketDataManager } from '../market-data/subscriptions/index.ts';
 import { InMemoryAlertEngine } from '../monitoring/alerts/index.ts';
-import { SmartAlertManager } from '../monitoring/alerts/smart-alerts.ts';
+import {
+  isSetupMissedByPriceMove,
+  SmartAlertManager,
+} from '../monitoring/alerts/smart-alerts.ts';
 import { SRSignalHistoryManager } from '../monitoring/alerts/sr-signal-history.ts';
 import {
   buildAppsScriptTemplateCode,
@@ -118,6 +121,7 @@ export class TerminalRuntime {
   private io: SocketIOServer | null = null;
   private technicalSettings: TechnicalSettings = structuredClone(DEFAULT_TECHNICAL_SETTINGS);
   private readonly snapshotCache = new Map<string, AnalysisSnapshot>();
+  private readonly srBacktestHistoryCache = new Map<string, { fetchedAt: number; candles: Candle[] }>();
   private readonly lastSmartAlertEvalAt = new Map<string, number>();
   private readonly dealingRangeLookbacks = new Map<string, number>();
   private liveStrategyBasket: LiveStrategyBasketConfig | null = null;
@@ -138,11 +142,15 @@ export class TerminalRuntime {
   private srBackgroundScanInFlight = false;
   private lastPaperBroadcastAt = 0;
 
-  constructor() {
-    this.platformStore = new PlatformSqliteStore();
+  constructor(options?: {
+    platformDbPath?: string;
+    signalDbPath?: string;
+    backtestDbPath?: string;
+  }) {
+    this.platformStore = new PlatformSqliteStore(options?.platformDbPath);
     this.authService = new AuthService(this.platformStore);
-    this.signalStore = new SignalSqliteStore();
-    this.backtestStore = new BacktestSqliteStore();
+    this.signalStore = new SignalSqliteStore(options?.signalDbPath);
+    this.backtestStore = new BacktestSqliteStore(options?.backtestDbPath);
 
     this.marketData = new MarketDataManager();
     this.alertEngine = new InMemoryAlertEngine();
@@ -887,10 +895,14 @@ export class TerminalRuntime {
   }
 
   public executeSmartSetupPaper(params: { setupId?: string; setup?: SmartTradeSetupAlert }) {
-    const matched =
+    const managerMatch =
       (params.setupId
         ? this.smartAlertManager.getAlerts().find((a) => a.id === params.setupId)
-        : undefined) ?? params.setup;
+        : undefined) ??
+      (params.setup?.dedupeKey
+        ? this.smartAlertManager.getAlerts().find((a) => a.dedupeKey === params.setup?.dedupeKey)
+        : undefined);
+    const matched = managerMatch ?? params.setup;
     if (!matched) {
       return { success: false as const, rejectionReason: 'Smart setup not found' };
     }
@@ -900,11 +912,45 @@ export class TerminalRuntime {
     if (matched.direction !== 'BUY' && matched.direction !== 'SELL') {
       return { success: false as const, rejectionReason: 'Invalid setup direction' };
     }
+    if (matched.stage !== 'RETEST_CONFIRMED') {
+      return {
+        success: false as const,
+        rejectionReason: 'Only confirmed RETEST_CONFIRMED setups can be paper traded (watches are excluded)',
+      };
+    }
+    if (matched.status !== 'TRIGGERED' || matched.expiredAt !== null) {
+      return {
+        success: false as const,
+        rejectionReason: `Setup is ${matched.status} and cannot be paper traded`,
+      };
+    }
+    if (matched.retestOutcome !== 'confirmed') {
+      return {
+        success: false as const,
+        rejectionReason: 'Setup retest outcome is not confirmed',
+      };
+    }
+    if (
+      this.smartAlertManager.getConfig().strictAPlusMode !== false &&
+      !isStrictAPlusSRSetup(matched)
+    ) {
+      return {
+        success: false as const,
+        rejectionReason:
+          'Setup does not meet Strict A+ Mode criteria (Strong S/A tier, MTF aligned, PA confirmed, R:R >= 1.5)',
+      };
+    }
 
     const quote = this.marketData.getQuote(matched.symbol);
     const currentPrice = quote?.price && quote.price > 0 ? quote.price : matched.entryPrice;
     if (!Number.isFinite(currentPrice) || currentPrice <= 0) {
       return { success: false as const, rejectionReason: 'Market price unavailable' };
+    }
+    if (isSetupMissedByPriceMove(matched, currentPrice)) {
+      return {
+        success: false as const,
+        rejectionReason: 'Setup missed: price already moved away from entry zone',
+      };
     }
 
     const isBuy = matched.direction === 'BUY';
@@ -1632,6 +1678,48 @@ export class TerminalRuntime {
     });
   }
 
+  private getCausalBacktestDepthForTf(timeframe: Timeframe): number {
+    if (
+      timeframe === '1m' ||
+      timeframe === '3m' ||
+      timeframe === '5m' ||
+      timeframe === '15m' ||
+      timeframe === '30m' ||
+      timeframe === '1H' ||
+      timeframe === '2H'
+    ) {
+      return 1500;
+    }
+    if (timeframe === '4H' || timeframe === '6H' || timeframe === '12H') {
+      return 900;
+    }
+    return 500;
+  }
+
+  private async fetchCachedSRBacktestHistory(
+    symbol: InstrumentSymbol,
+    timeframe: Timeframe,
+    depth: number,
+    force = false
+  ): Promise<Candle[]> {
+    const cacheKey = `${symbol}:${timeframe}:${depth}`;
+    const now = Date.now();
+    const cached = this.srBacktestHistoryCache.get(cacheKey);
+    if (!force && cached && now - cached.fetchedAt < 120_000 && cached.candles.length > 0) {
+      return cached.candles;
+    }
+    try {
+      const candles = await this.marketData.fetchRawHistory(symbol, timeframe, depth);
+      if (candles.length > 0) {
+        this.srBacktestHistoryCache.set(cacheKey, { fetchedAt: now, candles });
+        return candles;
+      }
+    } catch {
+      // Fallback safely to cached snapshot candles when network/feed is unavailable
+    }
+    return cached?.candles ?? this.marketData.getCachedCandles(symbol, timeframe);
+  }
+
   public async getAdvancedSRReport(
     symbol: InstrumentSymbol,
     timeframe: Timeframe,
@@ -1641,17 +1729,44 @@ export class TerminalRuntime {
     const mtfList: Timeframe[] = getAdaptiveMtfLaneTimeframes(timeframe);
     const uniqueTfs = Array.from(new Set<Timeframe>([timeframe, ...mtfList]));
 
-    const [snaps, dailyCandles] = await Promise.all([
-      Promise.all(
-        uniqueTfs.map(async (tf) => ({
-          timeframe: tf,
-          snapshot: await this.getSnapshot(symbol, tf, force && tf === timeframe).catch(() => null),
-        }))
-      ),
-      timeframe === '1D'
-        ? Promise.resolve<Candle[]>([])
-        : this.marketData.ensureHistory(symbol, '1D', false).catch(() => []),
-    ]);
+    const backtestDepth = this.getCausalBacktestDepthForTf(timeframe);
+    const [snaps, dailyCandles, backtestCandles, backtestMtfCandles, backtestDailyCandles] =
+      await Promise.all([
+        Promise.all(
+          uniqueTfs.map(async (tf) => ({
+            timeframe: tf,
+            snapshot: await this.getSnapshot(symbol, tf, force && tf === timeframe).catch(() => null),
+          }))
+        ),
+        timeframe === '1D'
+          ? Promise.resolve<Candle[]>([])
+          : this.marketData.ensureHistory(symbol, '1D', false).catch(() => []),
+        includeCausalBacktest
+          ? this.fetchCachedSRBacktestHistory(symbol, timeframe, backtestDepth, force)
+          : Promise.resolve<Candle[] | undefined>(undefined),
+        includeCausalBacktest
+          ? Promise.all(
+              mtfList
+                .filter((tf) => tf !== timeframe)
+                .map(async (tf) => ({
+                  timeframe: tf,
+                  candles: await this.fetchCachedSRBacktestHistory(
+                    symbol,
+                    tf,
+                    tf === '1D' || tf === '1W' || tf === '1M'
+                      ? 365
+                      : tf === '4H'
+                        ? 700
+                        : 1000,
+                    false
+                  ),
+                }))
+            )
+          : Promise.resolve<Array<{ timeframe: Timeframe; candles: Candle[] }> | undefined>(undefined),
+        includeCausalBacktest && timeframe !== '1D'
+          ? this.fetchCachedSRBacktestHistory(symbol, '1D', 365, false)
+          : Promise.resolve<Candle[] | undefined>(undefined),
+      ]);
 
     const activeSnapshot =
       snaps.find((s) => s.timeframe === timeframe)?.snapshot ??
@@ -1661,6 +1776,9 @@ export class TerminalRuntime {
       activeSnapshot,
       mtfSnapshots: snaps.filter((s) => mtfList.includes(s.timeframe)),
       dailyCandles,
+      backtestCandles,
+      backtestDailyCandles,
+      backtestMtfCandles: backtestMtfCandles?.filter((m) => m.candles.length > 0),
       smartAlertConfig: this.smartAlertManager.getConfig(),
       includeCausalBacktest,
     });
@@ -1752,12 +1870,15 @@ export class TerminalRuntime {
   ): void {
     const strictAPlus = this.smartAlertManager.getConfig().strictAPlusMode !== false;
     const filteredSetups = strictAPlus
-      ? setups.filter(
-          (s) =>
-            s.stage !== 'RETEST_CONFIRMED' ||
-            s.status !== 'TRIGGERED' ||
-            isStrictAPlusSRSetup(s)
-        )
+      ? setups.filter((s) => {
+          if (s.status !== 'EXPIRED' && (s.levelStrength !== 'Strong' || s.levelTier === 'B' || s.levelTier === 'C')) {
+            return false;
+          }
+          if (s.stage === 'RETEST_CONFIRMED' && s.status === 'TRIGGERED') {
+            return isStrictAPlusSRSetup(s);
+          }
+          return true;
+        })
       : setups;
     const res = this.smartAlertManager.syncEvaluatedSetups({
       symbol,
@@ -1793,23 +1914,55 @@ export class TerminalRuntime {
     currentPrice?: number
   ): void {
     if (!this.smartAlertManager.getConfig().enabled) return;
-    const mtfList: Timeframe[] = getAdaptiveMtfLaneTimeframes(activeSnapshot.timeframe);
-    const mtfSnapshots = mtfList.map((tf) => ({
-      timeframe: tf,
-      snapshot:
-        tf === activeSnapshot.timeframe
-          ? activeSnapshot
-          : this.snapshotCache.get(`${activeSnapshot.symbol}:${tf}`) ?? null,
-    }));
+
+    // Keep live unclosed bar price synced with latest tick without altering closed-bar structure
+    let patchedActive = activeSnapshot;
+    if (
+      typeof currentPrice === 'number' &&
+      Number.isFinite(currentPrice) &&
+      currentPrice > 0 &&
+      activeSnapshot.candles.length > 0 &&
+      !activeSnapshot.candles[activeSnapshot.candles.length - 1].isClosed
+    ) {
+      const updatedCandles = activeSnapshot.candles.slice();
+      const tail = updatedCandles[updatedCandles.length - 1];
+      updatedCandles[updatedCandles.length - 1] = {
+        ...tail,
+        close: currentPrice,
+        high: Math.max(tail.high, currentPrice),
+        low: Math.min(tail.low, currentPrice),
+      };
+      patchedActive = { ...activeSnapshot, candles: updatedCandles };
+    }
+
+    const dailyCandles =
+      patchedActive.timeframe === '1D'
+        ? patchedActive.candles
+        : this.marketData.getCachedCandles(patchedActive.symbol, '1D');
+
+    const mtfList: Timeframe[] = getAdaptiveMtfLaneTimeframes(patchedActive.timeframe);
+    const mtfSnapshots = mtfList.map((tf) => {
+      if (tf === patchedActive.timeframe) {
+        return { timeframe: tf, snapshot: patchedActive };
+      }
+      let snap = this.snapshotCache.get(`${patchedActive.symbol}:${tf}`) ?? null;
+      if (!snap) {
+        const cached = this.marketData.getCachedCandles(patchedActive.symbol, tf);
+        if (cached.length >= 15) {
+          snap = this.computeAndCacheSnapshot(patchedActive.symbol, tf, cached, dailyCandles);
+        }
+      }
+      return { timeframe: tf, snapshot: snap };
+    });
     const report = buildAdvancedSRReport({
-      activeSnapshot,
+      activeSnapshot: patchedActive,
       mtfSnapshots,
       smartAlertConfig: this.smartAlertManager.getConfig(),
       includeCausalBacktest: false,
     });
     this.reconcileSmartSetups(
-      activeSnapshot.symbol,
-      activeSnapshot.timeframe,
+      patchedActive.symbol,
+      patchedActive.timeframe,
       report.smartSetups,
       currentPrice ?? report.currentPrice,
       report.candles
