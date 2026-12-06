@@ -739,8 +739,14 @@ export function evaluateBreakoutRetestSystem(
 
   const scanStartIdx = Math.max(4, closedCandles.length - 120);
   const lastClosedIdx = closedCandles.length - 1;
-  const retestTol = safeAtr * config.retestToleranceAtr;
-  const breakoutBuffer = safeAtr * config.breakoutCloseBufferAtr;
+  const rollingAtrs: number[] = [];
+  for (let k = Math.max(0, closedCandles.length - 20); k < closedCandles.length; k++) {
+    rollingAtrs.push(closedCandles[k].high - closedCandles[k].low);
+  }
+  const avgRollAtr = rollingAtrs.length > 0 ? rollingAtrs.reduce((s, v) => s + v, 0) / rollingAtrs.length : safeAtr;
+  const dynAtrFactor = Math.min(1.15, Math.max(0.9, safeAtr / Math.max(1e-8, avgRollAtr)));
+  const retestTol = safeAtr * config.retestToleranceAtr * dynAtrFactor;
+  const breakoutBuffer = safeAtr * config.breakoutCloseBufferAtr * dynAtrFactor;
 
   // Helper to check if a zone is eligible under weak/strong, tier & MTF alignment rules
   const shouldIncludeForAlert = (
@@ -913,10 +919,16 @@ export function evaluateBreakoutRetestSystem(
               volRatio === null ||
               volRatio >= 0.85 ||
               (rejWickRatio >= 0.42 && conviction.closeLocation >= 0.68);
+            const is5mMomentumExpansion =
+              (timeframe === '5m' || timeframe === '3m' || timeframe === '1m') &&
+              volRatio !== null &&
+              volRatio >= 1.8 &&
+              bodyRatio >= 0.55;
             const paOk =
               !config.requirePaConfirmationOnRetest ||
               Boolean(paMatch) ||
-              wickConfirm;
+              wickConfirm ||
+              is5mMomentumExpansion;
             const barTrend = computeCausalBarTrend(closedCandles, i, mtfConsensus, lastClosedIdx);
             const chopBlocked = isLowEfficiencyChop(closedCandles, i, volRatio);
 

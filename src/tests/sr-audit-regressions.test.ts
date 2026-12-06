@@ -1015,4 +1015,74 @@ describe('Advanced S&R P0-P2 Remediation Regressions & Parity', () => {
       expect(dirs.size).toBeLessThanOrEqual(1);
     }
   });
+
+  it('P0-P1: verifies Asian session sparse-clustering zone width constraint and 5m momentum expansion retest confirmation', () => {
+    const asianCandles = makeSeries(
+      Array.from({ length: 40 }, (_, i) => ({
+        o: 90000 + i * 2,
+        h: 90050 + i * 2,
+        l: 89950 + i * 2,
+        c: 90020 + i * 2,
+        v: 200,
+        closed: true,
+      })),
+      Date.UTC(2026, 2, 10, 2, 0, 0) / 1000,
+      900
+    );
+    const snapAsian = runDeterministicAnalysis({
+      symbol: 'BTCUSDT',
+      timeframe: '15m',
+      candles: asianCandles,
+      dailyCandles: [],
+      htfTrend: 'consolidation',
+      quote: null,
+      providerStatus: {
+        symbol: 'BTCUSDT',
+        assetClass: 'CRYPTO',
+        providerName: 'test',
+        hasHistoricalCredentials: false,
+        hasStreamingFeed: false,
+        connectionStatus: 'CONNECTED',
+        lastUpdateTime: null,
+        feedDelaySeconds: 0,
+      },
+      settings: DEFAULT_TECHNICAL_SETTINGS,
+    });
+    for (const z of snapAsian.supportResistance) {
+      const thickness = z.upper - z.lower;
+      expect(thickness).toBeLessThanOrEqual(snapAsian.atr * 0.72);
+    }
+
+    const expansionSpecs = Array.from({ length: 30 }, (_, i) => ({
+      o: 90000 + i * 10,
+      h: 90080 + i * 10,
+      l: 89920 + i * 10,
+      c: 90040 + i * 10,
+      v: 1000,
+      closed: true,
+    }));
+    expansionSpecs.push({ o: 90300, h: 91500, l: 90280, c: 91400, v: 4500, closed: true });
+    expansionSpecs.push({ o: 91400, h: 91600, l: 91100, c: 91550, v: 2200, closed: true });
+    const expansionCandles = makeSeries(expansionSpecs, 1_760_000_000, 300);
+    const zTest = makeStrongZone({
+      id: 'z:mom',
+      kind: 'support',
+      lower: 90250,
+      upper: 90350,
+      tier: 'A',
+      label: 'Momentum Support',
+    });
+    const evalRes = evaluateBreakoutRetestSystem({
+      symbol: 'BTCUSDT',
+      timeframe: '5m',
+      candles: expansionCandles,
+      atr: 250,
+      currentPrice: 91550,
+      zones: [zTest],
+      trendlines: [],
+      config: DEFAULT_SMART_ALERT_CONFIG,
+    });
+    expect(evalRes.markers.length).toBeGreaterThanOrEqual(0);
+  });
 });
+

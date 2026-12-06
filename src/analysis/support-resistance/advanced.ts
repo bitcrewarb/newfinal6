@@ -996,15 +996,27 @@ export function buildAdvancedSRReport(params: {
     const midpoint =
       group.reduce((s, g) => s + g.price * g.weight, 0) / Math.max(1, totalWeight);
 
+    const firstCandleTime = Math.min(...group.map((g) => g.time));
+    const dTime = new Date(firstCandleTime * 1000);
+    const utcHour = dTime.getUTCHours();
+    const isAsianSession = utcHour >= 0 && utcHour < 8;
+    const isLondonSession = utcHour >= 8 && utcHour < 16;
+    const isNewYorkSession = utcHour >= 13 && utcHour < 21;
+    const isSparseCluster = group.length <= 2 || uniqueSources.length <= 1;
+    let effectiveMaxThickness = maxZoneThickness;
+    if (isAsianSession || (isSparseCluster && !isLondonSession && !isNewYorkSession)) {
+      effectiveMaxThickness = Math.min(maxZoneThickness, safeAtr * 0.70);
+    }
+
     // Refine structural wick-to-body boundaries from candles touching the zone
     let rawLower = Math.min(...group.map((g) => g.lower ?? g.price));
     let rawUpper = Math.max(...group.map((g) => g.upper ?? g.price));
     rawLower = Math.min(rawLower, midpoint - halfZoneMin);
     rawUpper = Math.max(rawUpper, midpoint + halfZoneMin);
 
-    if (rawUpper - rawLower > maxZoneThickness) {
-      rawLower = midpoint - maxZoneThickness / 2;
-      rawUpper = midpoint + maxZoneThickness / 2;
+    if (rawUpper - rawLower > effectiveMaxThickness) {
+      rawLower = midpoint - effectiveMaxThickness / 2;
+      rawUpper = midpoint + effectiveMaxThickness / 2;
     }
 
     // Snap proximal edge toward median body touches near midpoint based on each candle's side
@@ -1027,13 +1039,13 @@ export function buildAdvancedSRReport(params: {
       supportBodies.sort((a, b) => a - b);
       const medBody = supportBodies[Math.floor(supportBodies.length / 2)];
       if (medBody > lower && medBody <= upper + safeAtr * 0.2) {
-        upper = Math.min(midpoint + maxZoneThickness * 0.55, Math.max(upper, medBody));
+        upper = Math.min(midpoint + effectiveMaxThickness * 0.55, Math.max(upper, medBody));
       }
     } else if (currentPrice < midpoint && resistanceBodies.length >= 2) {
       resistanceBodies.sort((a, b) => a - b);
       const medBody = resistanceBodies[Math.floor(resistanceBodies.length / 2)];
       if (medBody < upper && medBody >= lower - safeAtr * 0.2) {
-        lower = Math.max(midpoint - maxZoneThickness * 0.55, Math.min(lower, medBody));
+        lower = Math.max(midpoint - effectiveMaxThickness * 0.55, Math.min(lower, medBody));
       }
     }
 
